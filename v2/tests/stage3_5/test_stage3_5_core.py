@@ -6,6 +6,8 @@ import json
 import sys
 import tempfile
 import unittest
+
+import numpy as np
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -14,6 +16,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.stage3_5_subject_point.frame_sampler import SampledFrame, _split_mjpeg_stream, plan_sample_frames
 from video_highlight.stage3_5_subject_point.pipeline import run_stage3_5
 from video_highlight.stage3_5_subject_point.prompt_builder import (
@@ -37,10 +40,10 @@ def passthrough_config() -> dict:
 
 class SamplingTests(unittest.TestCase):
     def test_plan_is_anchored_to_refined_start_and_end_is_exclusive(self) -> None:
-        self.assertEqual(plan_sample_frames(7, 38, 30.0, 2.0), [7, 22, 37])
+        self.assertEqual(plan_sample_frames(7, 38, 30.0, 2.0, FrameTimeline(np.arange(101) / 30)), [7, 22, 37])
 
     def test_sample_rate_above_source_deduplicates_frames(self) -> None:
-        self.assertEqual(plan_sample_frames(2, 6, 2.0, 10.0), [2, 3, 4, 5])
+        self.assertEqual(plan_sample_frames(2, 6, 2.0, 10.0, FrameTimeline(np.arange(7) / 2)), [2, 3, 4, 5])
 
     def test_mjpeg_pipe_is_split_without_persistent_frame_files(self) -> None:
         first = b"\xff\xd8first\xff\xd9"
@@ -216,10 +219,11 @@ class PassthroughPipelineTests(unittest.TestCase):
             stage1_video.mkdir(parents=True)
             stage3_video.mkdir(parents=True)
             # 故意给不存在的视频路径：若旁路错误地打开视频，本测试会立即失败。
-            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "missing.mp4", "fps": 10.0, "frame_count": 30, "width": 640, "height": 360})
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "missing.mp4", "fps": 10.0, "frame_count": 30, "duration_sec": 3.0, "width": 640, "height": 360})
+            FrameTimeline(np.arange(31) / 10).save(stage1_video / "frame_timeline.npz")
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_video / "refined_intervals.jsonl", [{"schema_version": "stage3.v2", "video_id": "0", "interval_id": "0_interval_0000", "start_frame": 3, "end_frame": 15, "subject": "dog"}])
-            write_json(stage3_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage3_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             summary = run_stage3_5(root / "stage1", root / "stage3", root / "stage3_5", passthrough_config(), strict=True)
             rows = [json.loads(line) for line in (root / "stage3_5/videos/0/subject_observations.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(summary["success_count"], 1)

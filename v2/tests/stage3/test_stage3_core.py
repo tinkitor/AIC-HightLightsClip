@@ -16,6 +16,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.stage3_boundary_refine.boundary_decoder import decode_boundaries
 from video_highlight.stage3_boundary_refine.feature_extractor import FeatureSequence
 from video_highlight.stage3_boundary_refine.frame_mapper import map_passthrough
@@ -38,7 +39,7 @@ class FrameMapperTests(unittest.TestCase):
     def test_passthrough_uses_half_open_frames(self) -> None:
         mapped = map_passthrough(
             {"start_sec": 1.01, "end_sec": 2.01},
-            {"fps": 30.0, "frame_count": 100},
+            {"fps": 30.0, "frame_count": 100, "_frame_timeline": FrameTimeline(np.arange(101) / 30)},
         )
         self.assertEqual(mapped["start_frame"], 30)
         self.assertEqual(mapped["end_frame"], 61)
@@ -72,8 +73,9 @@ class PassthroughPipelineTests(unittest.TestCase):
                 "video_id": "0", "duration_sec": 10.0, "fps": 30.0,
                 "frame_count": 300, "source_path": "missing-is-not-opened.mp4",
             })
+            FrameTimeline(np.arange(301) / 30).save(stage1_video / "frame_timeline.npz")
             write_jsonl(stage1_video / "scenes.jsonl", [{"scene_id": 0, "start_sec": 0.0, "end_sec": 10.0}])
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage2_video / "candidates.jsonl", [{
                 "video_id": "0", "candidate_id": "0_candidate_0000",
                 "start_sec": 1.01, "end_sec": 2.01, "coarse_score": 0.8,
@@ -81,7 +83,7 @@ class PassthroughPipelineTests(unittest.TestCase):
                 # 兼容读取历史 Stage 2，但 Stage 3 v2 必须丢弃这个旧字段。
                 "subject_point": [0.5, 0.5],
             }])
-            write_json(stage2_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage2_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             summary = run_stage3(
                 root / "stage1", root / "stage2", root / "stage3",
                 passthrough_config(), strict=True,

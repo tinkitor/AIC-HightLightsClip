@@ -587,7 +587,10 @@ class SAM2SubjectTracker:
         capture = cv2.VideoCapture(str(video_path))
         if not capture.isOpened():
             raise ArtifactValidationError(f"OpenCV 无法打开视频: {video_path}")
-        capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+        for _ in range(start):
+            if not capture.grab():
+                capture.release()
+                raise ArtifactValidationError("SAM2 镜头起点前解码结束")
         try:
             for local_index, frame_index in enumerate(range(start, end)):
                 ok, frame = capture.read()
@@ -1050,7 +1053,9 @@ class SAM2SubjectTracker:
             if visualization_dir is not None:
                 scene_visualization_dir = visualization_dir / str(interval["interval_id"]) / f"scene_{scene_index:03d}_{span_start}_{span_end}"
             visualizer = PropagationVisualizer(
-                self.visualization_config, scene_visualization_dir, source_fps, span_start
+                self.visualization_config, scene_visualization_dir, source_fps, span_start,
+                interval.get("_frame_timeline"),
+                span_end,
             )
             state = self.predictor.init_state(
                 video_path=str(directory),

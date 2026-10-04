@@ -45,6 +45,34 @@ SAM2 权重放在 `model_store/sam2/`；将 Hugging Face
 `IDEA-Research/grounding-dino-tiny` 的完整模型目录放在
 `model_store/grounding-dino-tiny/`。默认配置禁止运行时联网下载。
 
+## PTS 时间轴与旧产物重跑
+
+Stage 1 用 FFprobe 读取每一帧的 `best_effort_timestamp_time`，将首帧时刻归零，
+保存为 `frame_timeline.npz`。`boundaries_sec` 包含 N 个原帧起点和一个末帧结束边界；
+`origin_sec` 保存源视频首帧原始 PTS。元数据中的帧数和时长也由该表确定。
+
+- 镜头仍按检测出的原帧号切分，镜头秒数通过 PTS 表读取。
+- Stage 3 的开始秒数映射到包含该时刻的帧，结束秒数映射到下一边界，保持半开区间。
+- Stage 3.5 按真实时间间隔选帧，观察时间为原帧 PTS。
+- Stage 4 按真实时间插值构图中心；EMA 和运动限速按实际帧间时长缩放。
+- 调试视频默认按真实间隔播放；Stage 3.5 的显式 `--preview-fps` 仍允许改变播放速度。
+- Stage 2 默认直传 JPEG 视频帧序列及原 PTS，不再合成 MP4 或重复采样，详见视频传输模式。
+
+原视频定位不再使用 `秒数 * 平均 FPS` 或 `帧号 / 平均 FPS`。需要精确取帧的 OpenCV
+路径改为从头计数解码，避免 VFR 后端按平均 FPS seek；长视频的候选取帧可能因此更慢。
+PTS 缺失、非递增、越界或解码帧数不一致时会报错。
+
+旧产物缺少时间表或 `timebase_version=pts.v1` 时会明确拒绝继续消费/恢复。
+手动重跑应沿用原来的配置和参数，按 **Stage 1 → 2 → 3 → 3.5 → 4 → 5** 顺序执行，
+对已有输出目录使用 `--overwrite`。不能通过 `--resume` 把旧时间轴升级为 PTS；
+也可以选择新的 run-id，从头生成整批产物。Stage 5 仅重新导出结果。
+
+代码回归检查（仅使用临时合成视频，不运行模型推理）：
+
+```powershell
+python -m unittest discover -s tests -p 'test*.py' -q
+```
+
 ## 运行 Stage 1
 
 先处理一个视频：
@@ -69,6 +97,7 @@ python scripts/run_stage1.py --run-id baseline_stage1 --resume
 
 ```text
 metadata.json
+frame_timeline.npz
 scenes.jsonl
 segments.jsonl
 sample_map.jsonl
@@ -119,14 +148,32 @@ python scripts/run_stage2.py `
 
 ### 视频传输模式
 
-`data_url` 模式是默认模式。它读取 Stage 1 已经生成的 2 FPS JPEG，不重复
-解码原视频；客户端只将这些帧临时编码为低帧率 MP4，然后以 Base64
-`data:video/mp4` URL 发送：
+默认 `jpeg_sequence` 模式读取 Stage 1 的 JPEG 原字节，逐张以
+`data:video/jpeg;base64,<JPEG1>,<JPEG2>,...` 发送，不再编码/解码 MP4。
+当前服务端版本为 vLLM 0.28.0，其 [JPEG 序列加载实现](https://github.com/vllm-project/vllm/blob/v0.28.0/vllm/multimodal/media/video.py)
+支持通过 `media_io_kwargs.video` 传入时间元数据。
+`num_frames=-1` 使其读取全部已选图片，避免默认 32 帧上限截掉尾部。
+加载器及 HF 处理器的 `do_sample_frames` 均为 `false`。
+
+为了保持非均匀 PTS，传入 `frames_indices=round(窗口相对 PTS * 1000000)`，
+元数据 `fps=1000000`，使 Qwen 的 `frames_indices / fps` 换算出真实秒数。
+这里的 FPS 是**虚拟时间刻度**，不是实际采样率；不会生成百万帧。
+`total_num_frames` 是相应虚拟时间轴长度，`duration` 为原窗口时长。
+请求描述记录实际图片数、sample_id、PTS、时间刻度及有效请求参数。
+
+`context.max_frames=64` 仍在客户端控制视觉规模：超过上限的窗口先均匀选 64 张，
+再逐张直传这 64 张，不因窗口较长而压缩时间，也不再次丢帧。
+JPEG Base64 请求体通常大于 MP4；`max_payload_mib` 会检查实际载荷大小。
 
 ```yaml
 video_input:
-  mode: data_url
+  mode: jpeg_sequence
 ```
+
+`data_url` 是显式选择的 MP4 兼容模式，按原 PTS 映射到恒定帧率网格。
+若该网格会遗漏任何已选图片，会报错并建议使用 `jpeg_sequence`；仍可能出现填充重复帧。
+MP4 需要服务端解码，无法保证其加载器保留全部帧，正式运行建议使用默认 JPEG 模式。
+源视频定位始终使用原始 PTS 表，Stage 3.5/4 调试视频仍按真实间隔编码。
 
 `url` 模式不在客户端读取或编码媒体，只向 vLLM 发送 URL：
 
@@ -139,6 +186,14 @@ video_input:
 URL 模板支持 `video_id`、`segment_id`、`start_sec`、`end_sec`、`start_ms`、
 `end_ms` 和 `source_name`。推荐 URL 本身返回对应片段。若 URL 指向完整视频，
 只有在当前 vLLM 媒体解析器明确支持时，才应开启 `include_time_range_fields`。
+
+请求适配器强制关闭 HF 再次采样。JPEG 模式自动移除 HF 的 `fps`/`num_frames`
+采样参数，以载荷携带的时间元数据为准；保留其他配置。
+旧 MP4 的重复采样可能出现“实际数组 31 帧、元数据原帧数 32”的索引越界。
+`last_request_descriptor.json` 在发起 HTTP 前保存实际参数，报错后也可检查。
+
+Stage 2 成功标记及临时目录记录 `transport_version`，`--resume` 会拒绝复用旧传输结果。
+已经按 PTS 修正重跑的 Stage 1 可继续使用；手动以 `--overwrite` 重跑 Stage 2 及后续阶段。
 
 Stage 2 每个视频输出：
 
@@ -202,7 +257,7 @@ Stage 3 只负责时间边界和主体语义透传，`refined_intervals.jsonl` �
 
 ## Stage 3.5：逐采样帧多主体观察
 
-Stage 3.5 读取 Stage 3 最终高光区间，并只从 Stage 1 读取源视频路径、FPS 和
+Stage 3.5 读取 Stage 3 最终高光区间，并从 Stage 1 读取源视频路径、完整 PTS 时间表和
 总帧数。它不会复用 Stage 1 的粗采样帧，而是在每个 `[start_frame,end_frame)`
 内默认按 2 FPS 即时解码原视频，并逐帧向 Qwen 发送 JPEG。提示只传入 Stage 3 的
 `subject`、`reason` 和目标画幅比例。模型侧响应被压缩为单个 JSON 对象：
@@ -279,7 +334,7 @@ python scripts/visualize_stage3_5.py `
 Stage 4 以 Stage 3.5 的 `enriched_intervals.jsonl` 和 `subject_observations.jsonl`
 作为高光区间、主体语义、Grounding 短语和逐采样帧多主体点的唯一上游契约；仍可
 读取旧版 `subject_points.jsonl` 并自动适配为单目标观察。它只从 Stage 1 读取源视频
-路径、原始帧率/尺寸、`targetRatioWH` 和镜头边界；不会直接读取 Stage 2 或 Stage 3。
+路径、完整 PTS 时间表、原始尺寸、`targetRatioWH` 和镜头边界；不会直接读取 Stage 2 或 Stage 3。
 
 默认配置使用 Grounding DINO + SAM2：每个镜头起点和 Stage 3.5 锚点先执行开放词汇
 检测，多个 Qwen 点分别认领检测框；检测框与上一窗口对象框进行空间关联并复用稳定

@@ -22,17 +22,24 @@ generation:
     thinking_token_budget: 1024
     mm_processor_kwargs:
       fps: 2.0
-      do_sample_frames: true
+      # 对预选帧禁止 HF 二次采样；JPEG 序列请求自动移除这里的 fps。
+      do_sample_frames: false
 
 video_input:
   # url: 仅把可由 vLLM/WSL 访问的 URL 传给服务端，不在客户端编码。
   # data_url: 将 Stage 1 的低帧率 JPEG 序列编码为 MP4 Base64 data URL。
-  mode: data_url
+  # jpeg_sequence: 逐张直传已选 JPEG，附真实 PTS，禁止截断和再次采样。
+  # 已核对当前 vLLM 0.28.0 支持此协议，最多 context.max_frames 张。
+  mode: jpeg_sequence
   url_template: ""
   include_time_range_fields: false
   allowed_url_schemes: [http, https, file]
   fps: 2.0
   ffmpeg_bin: ffmpeg
+  # 以下编码参数仅用于显式 data_url 兼容模式；会拒绝遗漏图片的时间网格。
+  # 实际编码 FPS = ceil(窗口时长 * fps) / 窗口时长，保证分数秒结尾正确。
+  # FFprobe 会校验每帧 PTS、实际 FPS 和原窗口时长。
+  ffprobe_bin: ffprobe
   codec: libx264
   preset: veryfast
   crf: 28

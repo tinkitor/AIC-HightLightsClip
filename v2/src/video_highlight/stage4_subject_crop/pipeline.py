@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.hashing import mapping_sha256
 from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
@@ -165,6 +166,9 @@ def _plan_single_scene_span(
         "qwen_anchor",
         "qwen_linear",
         "qwen_anchor_hold",
+        "qwen_composition_anchor",
+        "qwen_composition_linear",
+        "qwen_composition_hold",
         "center_fallback",
     }
     pure_center_span = all(point.source in interpolation_sources for point in span_points)
@@ -223,7 +227,8 @@ def _plan_single_scene_span(
         and all(point.source in interpolation_sources for point in span_points)
     )
     smoothed = optimized if bypass_interpolated else smooth_trajectory(
-        optimized, frame_size, target_ratio, smoothing_config
+        optimized, frame_size, target_ratio, smoothing_config,
+        interval.get("_frame_timeline"), [point.frame for point in span_points]
     )
     smoothed = _guard_smoothed_mask_coverage(
         smoothed,
@@ -467,7 +472,8 @@ def process_video(
 
     final_dir = videos_output_dir / video_id
     # resume 的判定以成功标记为准，而不是仅检查目录是否存在。
-    if resume and (final_dir / "_SUCCESS.json").is_file():
+    if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
+        require_pts_success(final_dir)
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     work_dir = videos_output_dir / f".{video_id}.inprogress"
 
@@ -555,6 +561,7 @@ def process_video(
                 target_ratio,
                 config.get("visualization", {}),
                 float(metadata.get("fps", 30.0)),
+                metadata["_frame_timeline"],
             )
             # 每个 Stage 3.5 区间不会与其他区间重叠；先累积，循环结束后统一排序校验。
             crops.extend(interval_crops)
@@ -600,6 +607,7 @@ def process_video(
 
     # _SUCCESS.json 必须最后写入。它既是下游可消费标记，也是 --resume 的判定依据。
     success = success_record(video_id, elapsed_sec=timer.elapsed_sec, backend=config["tracking"].get("backend", "opencv"), interval_count=len(intervals_with_observations), prediction_frame_count=len(crops), fallback_count=fallback_count, validation=validation)
+    success["timebase_version"] = TIMELINE_VERSION
     write_json(work_dir / "_SUCCESS.json", success)
     # 同一文件系统内目录重命名把已验证的工作目录一次性提交为正式视频产物。
     work_dir.rename(final_dir)

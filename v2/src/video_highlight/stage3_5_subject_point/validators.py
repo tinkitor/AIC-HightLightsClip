@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl
+from video_highlight.common.frame_timeline import require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import attach_frame_timeline, timeline_from_metadata
 
 from .frame_sampler import plan_sample_frames
 
@@ -36,7 +38,9 @@ def load_video_inputs(stage1_dir: str | Path, stage3_dir: str | Path, video_id: 
         raise ArtifactValidationError(f"Stage 1 视频没有成功标记: {stage1_video}")
     if not (stage3_video / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 3 视频没有成功标记: {stage3_video}")
+    require_pts_success(stage3_video)
     metadata = _read_object(stage1_video / "metadata.json")
+    attach_frame_timeline(metadata, stage1_video)
     # 当切换环境后，视频路径发生改变，此时默认使用配置文件路径，默认mp4
     if not Path(metadata["source_path"]).is_file() and project_paths_config.get("video_root"):
         metadata["source_path"] = str(Path(project_paths_config["video_root"]) / (video_id+".mp4"))
@@ -77,6 +81,7 @@ def validate_config(config: dict[str, Any]) -> None:
 
 
 def validate_observations(observations: list[dict[str, Any]], intervals: list[dict[str, Any]], metadata: dict[str, Any], sample_fps: float) -> None:
+    timeline = timeline_from_metadata(metadata)
     bounds = {str(row["interval_id"]): (int(row["start_frame"]), int(row["end_frame"])) for row in intervals}
     seen: set[tuple[str, int]] = set()
     actual_by_interval: dict[str, list[tuple[int, int]]] = {interval_id: [] for interval_id in bounds}
@@ -85,6 +90,8 @@ def validate_observations(observations: list[dict[str, Any]], intervals: list[di
         if interval_id not in bounds or not bounds[interval_id][0] <= frame < bounds[interval_id][1]:
             raise ArtifactValidationError(f"主体观察帧越界: {interval_id}/{frame}")
         key = (interval_id, int(row["sample_index"]))
+        if abs(float(row["timestamp_sec"]) - timeline.frame_time(frame)) > 1e-6:
+            raise ArtifactValidationError(f"主体观察时间戳与 PTS 不一致: {key}")
         if key in seen:
             raise ArtifactValidationError(f"重复主体观察样本: {key}")
         seen.add(key)
@@ -151,7 +158,7 @@ def validate_observations(observations: list[dict[str, Any]], intervals: list[di
         raise ArtifactValidationError("frame_count 必须大于 0")
     fps = float(metadata["fps"])
     for interval_id, (start, end) in bounds.items():
-        expected_frames = plan_sample_frames(start, end, fps, sample_fps)
+        expected_frames = plan_sample_frames(start, end, fps, sample_fps, timeline)
         actual = sorted(actual_by_interval[interval_id])
         if actual != list(enumerate(expected_frames)):
             raise ArtifactValidationError(f"{interval_id} 的主体观察未完整覆盖计划采样帧")

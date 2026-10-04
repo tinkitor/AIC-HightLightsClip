@@ -6,6 +6,8 @@ import json
 import sys
 import tempfile
 import unittest
+
+import numpy as np
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -14,6 +16,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.stage2_coarse_highlight.candidate_merger import merge_candidates
 from video_highlight.stage2_coarse_highlight.pipeline import run_stage2
 from video_highlight.stage2_coarse_highlight.response_parser import parse_response
@@ -103,8 +106,10 @@ class MockPipelineTests(unittest.TestCase):
             root = Path(temp)
             video_dir = root / "stage1/videos/0"
             (video_dir / "coarse_frames").mkdir(parents=True)
-            (video_dir / "coarse_frames/000000.jpg").write_bytes(b"placeholder")
-            write_json(video_dir / "metadata.json", {"video_id": "0", "duration_sec": 5.0, "source_path": "0.mp4"})
+            from PIL import Image
+            Image.new("RGB", (8, 6)).save(video_dir / "coarse_frames/000000.jpg")
+            write_json(video_dir / "metadata.json", {"video_id": "0", "duration_sec": 5.0, "source_path": "0.mp4", "fps": 2.0, "frame_count": 10})
+            FrameTimeline(np.arange(11) / 2).save(video_dir / "frame_timeline.npz")
             write_jsonl(video_dir / "scenes.jsonl", [{"scene_id": 0, "start_sec": 0.0, "end_sec": 5.0}])
             write_jsonl(video_dir / "sample_map.jsonl", [{
                 "sample_id": 0, "timestamp_sec": 0.0, "original_frame": 0, "scene_id": 0,
@@ -115,11 +120,11 @@ class MockPipelineTests(unittest.TestCase):
             }])
             for name in ("audio_events.jsonl", "audio_timeline.jsonl", "asr.jsonl"):
                 write_jsonl(video_dir / name, [])
-            write_json(video_dir / "_SUCCESS.json", {"status": "success"})
+            write_json(video_dir / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             config = {
                 "api": {"healthcheck_on_start": False, "model": "mock", "base_url": "mock"},
                 "runtime": {"backend": "mock", "persist_request_descriptors": True, "persist_raw_responses": True},
-                "video_input": {"mode": "url", "url_template": "http://media/{video_id}/{segment_id}", "allowed_url_schemes": ["http"], "fps": 2.0},
+                "video_input": {"mode": "jpeg_sequence"},
                 "context": {"max_frames": 64},
                 "parsing": {"retries": 0, "clamp_out_of_range_times": True},
                 "scoring": {"weights": {"semantic": 0.4, "event": 0.2, "audio": 0.15, "quality": 0.15, "stability": 0.1}, "neutral_quality_score": 0.5, "neutral_stability_score": 0.5, "min_candidate_score": 0.1},
@@ -135,6 +140,13 @@ class MockPipelineTests(unittest.TestCase):
             self.assertEqual(candidates[1]["start_sec"], 3.5)
             self.assertTrue(all("subject_point" not in row for row in candidates))
             self.assertTrue(all("subject_point" not in row for row in subject_hints))
+            request = json.loads((root / "stage2/videos/0/requests.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(request["video"]["mode"], "jpeg_sequence")
+            self.assertEqual(request["media_io_kwargs"]["video"]["num_frames"], -1)
+            self.assertFalse(request["mm_processor_kwargs"]["do_sample_frames"])
+            self.assertNotIn("base64", json.dumps(request))
+            resumed = run_stage2(root / "stage1", root / "stage2", config, prompts, strict=True, resume=True)
+            self.assertEqual(resumed["skipped_count"], 1)
 
 
 if __name__ == "__main__":

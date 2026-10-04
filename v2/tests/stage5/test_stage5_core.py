@@ -61,9 +61,9 @@ class SubmissionPipelineTests(unittest.TestCase):
                 "targetRatioWH": [16, 9],
             },
         )
-        write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
+        write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
         write_jsonl(stage4_video / "crops.jsonl", crops)
-        write_json(stage4_video / "_SUCCESS.json", {"status": "success"})
+        write_json(stage4_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
 
     def test_pipeline_preserves_index_order_and_empty_video(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -73,8 +73,8 @@ class SubmissionPipelineTests(unittest.TestCase):
                 {"video_id": "a", "targetRatioWH": [16, 9]},
             ]
             write_json(root / "index.json", index)
-            write_json(root / "stage1/_SUCCESS.json", {"status": "success"})
-            write_json(root / "stage4/_SUCCESS.json", {"status": "success"})
+            write_json(root / "stage1/_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
+            write_json(root / "stage4/_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             self._prepare_video(
                 root,
                 "b",

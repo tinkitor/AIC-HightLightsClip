@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from video_highlight.common.frame_timeline import FrameTimeline
 from .boundary_limiter import legal_crop_from_state
 
 
@@ -13,6 +14,8 @@ def smooth_trajectory(
     frame_size: tuple[int, int],
     target_ratio: tuple[float, float],
     config: dict[str, Any],
+    timeline: FrameTimeline | None = None,
+    frames: list[int] | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """对裁剪框轨迹做时域平滑。
 
@@ -35,6 +38,8 @@ def smooth_trajectory(
 
     if not crops:
         return []
+    if timeline is not None and (frames is None or len(frames) != len(crops)):
+        raise ValueError("平滑轨迹与 PTS 帧号不匹配")
     # 平滑系数：中心与宽度分别使用不同的 EMA 系数
     center_alpha = float(config.get("center_alpha", 0.25))
     width_alpha = float(config.get("width_alpha", 0.15))
@@ -44,22 +49,34 @@ def smooth_trajectory(
     # 宽度取对数是为了让放大/缩小在 EMA 中对称
     state: tuple[float, float, float] | None = None
     output: list[tuple[float, float, float, float]] = []
-    for x, y, width, height in crops:
+    for index, (x, y, width, height) in enumerate(crops):
+        elapsed_steps = 1.0
+        if timeline is not None and index > 0:
+            assert frames is not None
+            dt = timeline.frame_time(frames[index]) - timeline.frame_time(frames[index - 1])
+            if dt <= 0:
+                raise ValueError("平滑轨迹 PTS 未严格递增")
+            # Retain the existing per-frame tuning on CFR, scale by elapsed
+            # real time on VFR. Average cadence is a unit, not a frame lookup.
+            elapsed_steps = dt * timeline.frame_count / timeline.duration_sec
+        effective_center_alpha = 1 - (1 - min(1.0, max(0.0, center_alpha))) ** elapsed_steps
+        effective_width_alpha = 1 - (1 - min(1.0, max(0.0, width_alpha))) ** elapsed_steps
+        effective_max_step = max_step * elapsed_steps
         # 当前帧的期望状态：中心点 + 对数宽度
         desired = (x + width * 0.5, y + height * 0.5, math.log(max(width, 1.0)))
         if state is None:
             state = desired  # 第一帧直接采用期望状态，不做平滑
         else:
             # 计算中心点的 EMA 步长
-            dx = center_alpha * (desired[0] - state[0])
-            dy = center_alpha * (desired[1] - state[1])
+            dx = effective_center_alpha * (desired[0] - state[0])
+            dy = effective_center_alpha * (desired[1] - state[1])
             distance = math.hypot(dx, dy)
             # 限制 EMA 单帧步长，避免突然跳变
-            if max_step > 0 and distance > max_step:
-                scale = max_step / distance
+            if effective_max_step > 0 and distance > effective_max_step:
+                scale = effective_max_step / distance
                 dx, dy = dx * scale, dy * scale
             # 更新状态：中心点用 EMA，宽度在对数空间用 EMA
-            state = (state[0] + dx, state[1] + dy, state[2] + width_alpha * (desired[2] - state[2]))
+            state = (state[0] + dx, state[1] + dy, state[2] + effective_width_alpha * (desired[2] - state[2]))
         # 从平滑状态重建合法裁剪框（修正宽高比、裁剪到帧边界内）
         output.append(legal_crop_from_state(state[0], state[1], math.exp(state[2]), frame_size, target_ratio))
     return output

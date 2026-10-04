@@ -9,6 +9,7 @@ from scenedetect import SceneManager, open_video
 from scenedetect.detectors import ContentDetector, ThresholdDetector
 
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.contracts.schema_versions import STAGE1_SCHEMA_VERSION
 
 
@@ -16,6 +17,7 @@ def detect_scenes(
     video_id: str,
     video_path: str | Path,
     config: dict[str, Any],
+    timeline: FrameTimeline,
 ) -> list[dict[str, Any]]:
     """使用内容切换检测，可选叠加渐入渐出检测。"""
     backend = str(config.get("backend", "opencv"))
@@ -45,8 +47,9 @@ def detect_scenes(
         scene_list = [(video.base_timecode, video.duration)]
     scenes: list[dict[str, Any]] = []
     for scene_id, (start, end) in enumerate(scene_list):
-        start_sec = float(start.get_seconds())
-        end_sec = float(end.get_seconds())
+        start_frame, end_frame = int(start.get_frames()), int(end.get_frames())
+        start_sec = timeline.frame_time(start_frame)
+        end_sec = timeline.frame_time(end_frame)
         if end_sec <= start_sec:
             continue
         scenes.append(
@@ -56,8 +59,8 @@ def detect_scenes(
                 "scene_id": scene_id,
                 "start_sec": start_sec,
                 "end_sec": end_sec,
-                "start_frame": int(start.get_frames()),
-                "end_frame": int(end.get_frames()),
+                "start_frame": start_frame,
+                "end_frame": end_frame,
                 "frame_interval": "[start_frame,end_frame)",
                 "transition_type": "pyscenedetect",
                 "detectors": ["content", "threshold"] if config.get("detect_fades", True) else ["content"],

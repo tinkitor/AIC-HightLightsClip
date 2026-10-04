@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import FrameTimeline, timeline_from_metadata
 from video_highlight.common.hashing import mapping_sha256
 from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
 from video_highlight.common.runtime import Timer
@@ -32,7 +34,7 @@ from .response_parser import parse_predictions
 from .validators import list_stage3_video_ids, load_video_inputs, validate_artifacts, validate_config, validate_observations
 
 
-def _observation_row(video_id: str, interval: dict[str, Any], sample_index: int, frame: int, fps: float, prediction: dict[str, Any], mode: str) -> dict[str, Any]:
+def _observation_row(video_id: str, interval: dict[str, Any], sample_index: int, frame: int, timeline: FrameTimeline, prediction: dict[str, Any], mode: str) -> dict[str, Any]:
     """把模型局部 sample_index 和上游时间轴合成稳定的多主体观察记录。"""
 
     return {
@@ -41,7 +43,7 @@ def _observation_row(video_id: str, interval: dict[str, Any], sample_index: int,
         "interval_id": str(interval["interval_id"]),
         "sample_index": sample_index,
         "frame": frame,
-        "timestamp_sec": frame / fps,
+        "timestamp_sec": timeline.frame_time(frame),
         "subject": interval.get("subject"),
         "group_mode": prediction.get("group_mode", "multiple"),
         "composition_mode": prediction.get("composition_mode", "single_focus"),
@@ -128,7 +130,8 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
     """处理一个视频，并以目录重命名作为原子提交点。"""
 
     final_dir = videos_output_dir / video_id
-    if resume and (final_dir / "_SUCCESS.json").is_file():
+    if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
+        require_pts_success(final_dir)
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     work_dir = videos_output_dir / f".{video_id}.inprogress"
     if overwrite:
@@ -140,6 +143,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
 
     # Stage 1 粗采样文件从不进入返回值；这里只得到元数据和 Stage 3 最终区间。
     metadata, intervals = load_video_inputs(stage1_dir, stage3_dir, video_id,project_paths_config)
+    timeline = timeline_from_metadata(metadata)
     mode = str(config["runtime"].get("mode", "predict"))
     fps = float(metadata["fps"])
     sample_fps = float(config["sampling"].get("fps", 2.0))
@@ -151,7 +155,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
     with (Timer() as timer):
         for interval in intervals:
             start, end = int(interval["start_frame"]), int(interval["end_frame"])
-            planned_frames = plan_sample_frames(start, end, fps, sample_fps)
+            planned_frames = plan_sample_frames(start, end, fps, sample_fps, timeline)
             missing_predictions: list[int] = []
             error_predictions: list[dict[str, Any]] = []
             if mode == "passthrough":
@@ -182,6 +186,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
                     max_side=int(config["sampling"].get("max_side", 1024)),
                     decoder=str(config["sampling"].get("decoder", "auto")),
                     ffmpeg_bin=str(config["sampling"].get("ffmpeg_bin", "ffmpeg")),
+                    timeline=timeline,
                 )
                 # 精简协议固定单帧请求，避免小模型在数组包装中复制 prediction。
                 step = 1
@@ -201,7 +206,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
                     requests.append(request_chunk)
                     raw_responses.extend(raw_response_chunk)
             interval_observations = [
-                _observation_row(video_id, interval, index, frame, fps, predictions[index], mode)
+                _observation_row(video_id, interval, index, frame, timeline, predictions[index], mode)
                 for index, frame in enumerate(planned_frames)
             ]
             observation_rows.extend(interval_observations)
@@ -258,6 +263,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
         sample_fps=sample_fps,
         validation=validation,
     )
+    success["timebase_version"] = TIMELINE_VERSION
     write_json(work_dir / "_SUCCESS.json", success)
     work_dir.rename(final_dir)
     return success

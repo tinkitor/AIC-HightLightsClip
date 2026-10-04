@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.hashing import mapping_sha256
 from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
@@ -255,7 +256,8 @@ def process_video(
 
     final_dir = videos_output_dir / video_id
     # 已成功视频的恢复是视频级跳过，不会重新加载上游文件或初始化候选处理。
-    if resume and (final_dir / "_SUCCESS.json").is_file():
+    if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
+        require_pts_success(final_dir)
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     work_dir = videos_output_dir / f".{video_id}.inprogress"
     if overwrite:
@@ -304,6 +306,7 @@ def process_video(
         empty_gate=gate,
         validation=validation,
     )
+    success["timebase_version"] = TIMELINE_VERSION
     write_json(work_dir / "_SUCCESS.json", success)
     # 同文件系统目录重命名作为提交点；Stage 4 只读取带成功标记的正式目录。
     work_dir.rename(final_dir)

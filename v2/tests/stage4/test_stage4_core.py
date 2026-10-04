@@ -17,6 +17,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.stage4_subject_crop.boundary_limiter import finalize_bbox, legal_crop_from_state, maximum_crop_width
 from video_highlight.stage4_subject_crop.crop_candidates import generate_crop_candidates
 from video_highlight.stage4_subject_crop.composition_scorer import composition_cost
@@ -1238,12 +1239,13 @@ class CenterPipelineTests(unittest.TestCase):
             stage3_5_video = root / "stage3_5/videos/0"
             stage1_video.mkdir(parents=True)
             stage3_5_video.mkdir(parents=True)
-            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "not-used.mp4", "width": 720, "height": 1280, "display_width": 720, "display_height": 1280, "frame_count": 20, "fps": 30.0, "targetRatioWH": [16, 9]})
+            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "not-used.mp4", "width": 720, "height": 1280, "display_width": 720, "display_height": 1280, "frame_count": 20, "fps": 30.0, "duration_sec": 20 / 30, "targetRatioWH": [16, 9]})
+            FrameTimeline(np.arange(21) / 30).save(stage1_video / "frame_timeline.npz")
             write_jsonl(stage1_video / "scenes.jsonl", [{"scene_id": 0, "start_frame": 0, "end_frame": 20}])
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_5_video / "enriched_intervals.jsonl", [{"video_id": "0", "interval_id": "0_interval_0000", "start_frame": 2, "end_frame": 6, "subject": "dog"}])
             write_jsonl(stage3_5_video / "subject_points.jsonl", [{"video_id": "0", "interval_id": "0_interval_0000", "sample_index": 0, "frame": 2, "subject_point": [0.3, 0.4]}])
-            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             summary = run_stage4(
                 root / "stage1",
                 root / "stage3_5",
@@ -1266,9 +1268,10 @@ class CenterPipelineTests(unittest.TestCase):
             stage3_5_video = root / "stage3_5/videos/0"
             stage1_video.mkdir(parents=True)
             stage3_5_video.mkdir(parents=True)
-            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "not-used.mp4", "width": 1000, "height": 500, "frame_count": 10, "fps": 10.0, "targetRatioWH": [16, 9]})
+            write_json(stage1_video / "metadata.json", {"video_id": "0", "source_path": "not-used.mp4", "width": 1000, "height": 500, "frame_count": 10, "fps": 10.0, "duration_sec": 1.0, "targetRatioWH": [16, 9]})
+            FrameTimeline(np.arange(11) / 10).save(stage1_video / "frame_timeline.npz")
             write_jsonl(stage1_video / "scenes.jsonl", [{"scene_id": 0, "start_frame": 0, "end_frame": 10}])
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_5_video / "enriched_intervals.jsonl", [{
                 "schema_version": "stage3.5.v2", "video_id": "0", "interval_id": "0_interval_0000",
                 "start_frame": 2, "end_frame": 5, "subject": "two people",
@@ -1283,7 +1286,7 @@ class CenterPipelineTests(unittest.TestCase):
                     {"target_id": "right", "description": "right", "grounding_phrase": "person", "subject_point": [0.8, 0.5], "confidence": 0.8, "visibility": "visible"},
                 ],
             }])
-            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success"})
+            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             summary = run_stage4(root / "stage1", root / "stage3_5", root / "stage4", center_config(), {"video_root": str(root)}, strict=True)
             tracks = [json.loads(line) for line in (root / "stage4/videos/0/tracks.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(summary["success_count"], 1)

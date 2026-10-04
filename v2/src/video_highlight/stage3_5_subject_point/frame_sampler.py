@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import FrameTimeline
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +29,8 @@ class SampledFrame:
     decoder_backend: str = "opencv"
 
 
-def plan_sample_frames(start_frame: int, end_frame: int, source_fps: float, sample_fps: float) -> list[int]:
+def plan_sample_frames(start_frame: int, end_frame: int, source_fps: float, sample_fps: float,
+                       timeline: FrameTimeline) -> list[int]:
     """生成锚定区间首帧的确定性采样计划，输入区间为左闭右开。"""
 
     if not (0 <= start_frame < end_frame):
@@ -37,18 +39,7 @@ def plan_sample_frames(start_frame: int, end_frame: int, source_fps: float, samp
         raise ArtifactValidationError(f"非法源 FPS: {source_fps}")
     if not (math.isfinite(sample_fps) and sample_fps > 0):
         raise ArtifactValidationError(f"非法采样 FPS: {sample_fps}")
-    # sample_fps 高于源 FPS 时，同一原始帧可能被多次命中；去重后等价于逐帧取样。
-    step = source_fps / sample_fps
-    frames: list[int] = []
-    index = 0
-    while True:
-        frame = start_frame + int(round(index * step))
-        if frame >= end_frame:
-            break
-        if not frames or frame != frames[-1]:
-            frames.append(frame)
-        index += 1
-    return frames
+    return timeline.sample_frames(start_frame, end_frame, sample_fps)
 
 
 def _resize(frame: Any, max_side: int) -> Any:
@@ -67,7 +58,7 @@ def _encode_sample(
     frame: Any,
     sample_index: int,
     frame_number: int,
-    source_fps: float,
+    timeline: FrameTimeline,
     jpeg_quality: int,
     max_side: int,
     decoder_backend: str,
@@ -84,7 +75,7 @@ def _encode_sample(
     return SampledFrame(
         sample_index=sample_index,
         frame=frame_number,
-        timestamp_sec=frame_number / source_fps,
+        timestamp_sec=timeline.frame_time(frame_number),
         jpeg_bytes=encoded.tobytes(),
         width=width,
         height=height,
@@ -95,7 +86,7 @@ def _encode_sample(
 def _sample_with_opencv(
     source_path: str | Path,
     frame_numbers: list[int],
-    source_fps: float,
+    timeline: FrameTimeline,
     jpeg_quality: int,
     max_side: int,
 ) -> list[SampledFrame]:
@@ -104,7 +95,10 @@ def _sample_with_opencv(
     capture = cv2.VideoCapture(str(source_path))
     if not capture.isOpened():
         raise ArtifactValidationError(f"无法打开源视频: {source_path}")
-    capture.set(cv2.CAP_PROP_POS_FRAMES, frame_numbers[0])
+    for _ in range(frame_numbers[0]):
+        if not capture.grab():
+            capture.release()
+            raise ArtifactValidationError("采样起点前解码结束")
     targets = set(frame_numbers)
     last = frame_numbers[-1]
     current = frame_numbers[0]
@@ -116,7 +110,7 @@ def _sample_with_opencv(
                 raise ArtifactValidationError(f"视频在原始帧 {current} 前意外结束: {source_path}")
             if current in targets:
                 sampled.append(_encode_sample(
-                    frame, len(sampled), current, source_fps,
+                    frame, len(sampled), current, timeline,
                     jpeg_quality, max_side, "opencv",
                 ))
             current += 1
@@ -147,7 +141,7 @@ def _split_mjpeg_stream(payload: bytes) -> list[bytes]:
 def _sample_with_ffmpeg(
     source_path: str | Path,
     frame_numbers: list[int],
-    source_fps: float,
+    timeline: FrameTimeline,
     jpeg_quality: int,
     max_side: int,
     ffmpeg_bin: str,
@@ -193,7 +187,7 @@ def _sample_with_ffmpeg(
         if frame is None:
             raise ArtifactValidationError(f"FFmpeg JPEG 回读失败: frame={frame_number}")
         sampled.append(_encode_sample(
-            frame, sample_index, frame_number, source_fps,
+            frame, sample_index, frame_number, timeline,
             jpeg_quality, max_side, "ffmpeg_bt709_fallback",
         ))
     return sampled
@@ -207,30 +201,35 @@ def sample_interval(
     max_side: int = 1024,
     decoder: str = "auto",
     ffmpeg_bin: str = "ffmpeg",
+    timeline: FrameTimeline | None = None,
 ) -> list[SampledFrame]:
     """即时采样区间帧；auto 先用 OpenCV，失败后回退到色彩兼容 FFmpeg。"""
 
     if not frame_numbers:
         return []
+    if timeline is None:
+        raise ArtifactValidationError("采样需要原视频 PTS 时间表")
     if frame_numbers != sorted(set(frame_numbers)):
         raise ArtifactValidationError("frame_numbers 必须严格递增且无重复")
+    if frame_numbers[0] < 0 or frame_numbers[-1] >= timeline.frame_count:
+        raise ArtifactValidationError("采样帧号超出原视频 PTS 时间表")
     backend = str(decoder).lower()
     if backend not in {"auto", "opencv", "ffmpeg"}:
         raise ArtifactValidationError(f"未知采样解码器: {decoder}")
     if backend == "ffmpeg":
         return _sample_with_ffmpeg(
-            source_path, frame_numbers, source_fps, jpeg_quality, max_side, ffmpeg_bin
+            source_path, frame_numbers, timeline, jpeg_quality, max_side, ffmpeg_bin
         )
     try:
         return _sample_with_opencv(
-            source_path, frame_numbers, source_fps, jpeg_quality, max_side
+            source_path, frame_numbers, timeline, jpeg_quality, max_side
         )
     except ArtifactValidationError as opencv_error:
         if backend == "opencv":
             raise
         try:
             return _sample_with_ffmpeg(
-                source_path, frame_numbers, source_fps, jpeg_quality, max_side, ffmpeg_bin
+                source_path, frame_numbers, timeline, jpeg_quality, max_side, ffmpeg_bin
             )
         except ArtifactValidationError as ffmpeg_error:
             raise ArtifactValidationError(

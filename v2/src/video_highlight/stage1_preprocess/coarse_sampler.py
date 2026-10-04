@@ -9,14 +9,15 @@ from typing import Any
 import cv2
 
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import timeline_from_metadata
 from video_highlight.contracts.schema_versions import STAGE1_SCHEMA_VERSION
 
 from .frame_writer import write_jpeg
-from .timestamp_map import FrameClock, SamplingSchedule
+from .timestamp_map import SamplingSchedule
 
 
-def _scene_id(timestamp_sec: float, scene_end_times: list[float]) -> int:
-    return min(bisect_right(scene_end_times, timestamp_sec), max(0, len(scene_end_times) - 1))
+def _scene_id(frame: int, scene_end_frames: list[int]) -> int:
+    return min(bisect_right(scene_end_frames, frame), max(0, len(scene_end_frames) - 1))
 
 
 def sample_video(
@@ -35,8 +36,8 @@ def sample_video(
     output.mkdir(parents=True, exist_ok=True)
     sample_fps = float(config.get("fps", 2.0))
     schedule = SamplingSchedule(sample_fps)
-    clock = FrameClock(float(metadata["fps"]))
-    scene_ends = [float(scene["end_sec"]) for scene in scenes]
+    timeline = timeline_from_metadata(metadata)
+    scene_ends = [int(scene["end_frame"]) for scene in scenes]
     samples: list[dict[str, Any]] = []
     decoded_frames = 0
     last_timestamp = 0.0
@@ -46,7 +47,9 @@ def sample_video(
             if not ok:
                 break
             frame_index = decoded_frames
-            timestamp = clock.resolve(frame_index, float(capture.get(cv2.CAP_PROP_POS_MSEC)))
+            if frame_index >= timeline.frame_count:
+                raise ArtifactValidationError("解码帧数超过 PTS 时间表")
+            timestamp = timeline.frame_time(frame_index)
             last_timestamp = timestamp
             decoded_frames += 1 # TODO 此处的decoded_frames与frame_index有脱裤子放屁嫌疑
             if not schedule.due(timestamp):
@@ -69,7 +72,7 @@ def sample_video(
                     "scheduled_sec": scheduled,
                     "timestamp_sec": timestamp,
                     "original_frame": frame_index,
-                    "scene_id": _scene_id(timestamp, scene_ends),
+                    "scene_id": _scene_id(frame_index, scene_ends),
                     "image_path": f"coarse_frames/{file_name}",
                     "width": width,
                     "height": height,
@@ -79,6 +82,8 @@ def sample_video(
         capture.release()
     if decoded_frames == 0 or not samples:
         raise ArtifactValidationError(f"视频未解码出有效帧: {video_path}")
+    if decoded_frames != timeline.frame_count:
+        raise ArtifactValidationError(f"解码帧数与 PTS 时间表不一致: {decoded_frames} != {timeline.frame_count}")
     return samples, {
         "decoded_frame_count": decoded_frames,
         "last_decoded_timestamp_sec": last_timestamp,

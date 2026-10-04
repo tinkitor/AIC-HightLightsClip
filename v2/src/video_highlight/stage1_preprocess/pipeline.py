@@ -28,6 +28,9 @@ from typing import Any, Iterable
 import numpy as np
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import (
+    TIMELINE_FILE, TIMELINE_VERSION, probe_frame_timeline, require_pts_success,
+)
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.hashing import mapping_sha256
 from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
@@ -246,7 +249,10 @@ def process_video(
     final_dir = videos_output_dir / video_id
     success_path = final_dir / "_SUCCESS.json"
     # 断点续跑只信任显式成功标记，不能仅凭目录存在就认定处理完成。
-    if resume and success_path.is_file():
+    if resume and not overwrite and success_path.is_file():
+        require_pts_success(final_dir)
+        if not (final_dir / TIMELINE_FILE).is_file():
+            raise ArtifactValidationError(f"旧 Stage 1 产物缺少 PTS 时间表，请使用 --overwrite: {final_dir}")
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     if final_dir.exists():
         # 避免默认覆盖一套可能仍有分析价值的旧产物。
@@ -272,10 +278,21 @@ def process_video(
             )
             # 目标画幅来自比赛索引，Stage 1 不使用它做裁剪，但需要向后传递。
             metadata["targetRatioWH"] = row.get("targetRatioWH")
+            timeline = probe_frame_timeline(video_path, float(metadata["duration_sec"]),
+                                            str(config.get("ffprobe_bin", "ffprobe")))
+            timeline.save(work_dir / TIMELINE_FILE)
+            metadata.update({
+                "frame_count": timeline.frame_count,
+                "duration_sec": timeline.duration_sec,
+                "frame_timeline_file": TIMELINE_FILE,
+                "timebase_version": TIMELINE_VERSION,
+                "video_pts_origin_sec": timeline.origin_sec,
+                "_frame_timeline": timeline,
+            })
             scene_config = config.get("scene_detection", {})
             # 第三步：正常模式调用 PySceneDetect；关闭时仍生成全视频单镜头契约。
             scenes = (
-                detect_scenes(video_id, video_path, scene_config)
+                detect_scenes(video_id, video_path, scene_config, timeline)
                 if bool(scene_config.get("enabled", True))
                 else _single_scene(video_id, metadata)
             )
@@ -298,7 +315,7 @@ def process_video(
                 config.get("segments", {}),
             )
             # 先写视觉侧结构化产物；所有写入仍位于 inprogress 临时目录。
-            write_json(work_dir / "metadata.json", metadata)
+            write_json(work_dir / "metadata.json", {key: value for key, value in metadata.items() if not key.startswith("_")})
             write_jsonl(work_dir / "scenes.jsonl", scenes)
             write_jsonl(work_dir / "sample_map.jsonl", samples)
             write_jsonl(work_dir / "segments.jsonl", segments)
@@ -321,6 +338,7 @@ def process_video(
             validation=validation,
         )
         # _SUCCESS 最后写入；随后把整个目录一次性提升为正式产物目录。
+        success["timebase_version"] = TIMELINE_VERSION
         write_json(work_dir / "_SUCCESS.json", success)
         work_dir.rename(final_dir)
         return success

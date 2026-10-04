@@ -12,6 +12,7 @@ from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl, write_json
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import require_pts_success
 from video_highlight.common.hashing import file_sha256, mapping_sha256
 from video_highlight.common.manifest import utc_now_iso
 from video_highlight.common.runtime import Timer
@@ -48,6 +49,8 @@ def _load_stage4_crops(stage4_dir: Path, video_id: str, require_success: bool) -
     video_dir = stage4_dir / "videos" / video_id
     if require_success and not (video_dir / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 4 视频没有成功标记: {video_dir}")
+    if require_success:
+        require_pts_success(video_dir)
     crops_path = video_dir / "crops.jsonl"
     if not crops_path.is_file():
         raise ArtifactValidationError(f"Stage 4 缺少构图结果: {crops_path}")

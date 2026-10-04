@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import timeline_from_metadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +47,7 @@ def decode_candidate(
     source_path = Path(str(metadata.get("source_path", "")))
     if not source_path.is_file():
         raise ArtifactValidationError(f"Stage 1 metadata.source_path 不存在: {source_path}")
-    fps = float(metadata["fps"])
+    timeline = timeline_from_metadata(metadata)
     frame_count = int(metadata["frame_count"])
     duration = float(metadata["duration_sec"])
     sample_fps = float(config.get("fps", 10.0))
@@ -66,31 +67,33 @@ def decode_candidate(
     if not capture.isOpened():
         raise ArtifactValidationError(f"OpenCV 无法打开视频: {source_path}")
     # 从稍早一帧开始，避免关键帧 seek 落到候选起点之后。
-    seek_frame = max(0, min(frame_count - 1, int(math.floor(start_sec * fps)) - 1))
-    capture.set(cv2.CAP_PROP_POS_FRAMES, seek_frame)
+    seek_frame = max(0, timeline.floor_frame(start_sec) - 1)
+    # OpenCV frame seeking itself uses nominal FPS on some VFR backends.
+    # Count decoded frames from the beginning to preserve source ordinals.
+    for _ in range(seek_frame):
+        if not capture.grab():
+            capture.release()
+            raise ArtifactValidationError("候选起点前解码结束")
     step_sec = 1.0 / sample_fps
     next_sample_sec = start_sec
     timestamps: list[float] = []
     frame_indices: list[int] = []
     gray_frames: list[np.ndarray] = []
-    previous_timestamp = -1.0
+    frame_index = seek_frame - 1
     try:
         while True:
             ok, frame = capture.read()
             if not ok:
                 break
-            frame_index = max(0, int(round(capture.get(cv2.CAP_PROP_POS_FRAMES))) - 1)
-            position_msec = float(capture.get(cv2.CAP_PROP_POS_MSEC))
-            fallback = frame_index / fps
-            timestamp = position_msec / 1000.0 if math.isfinite(position_msec) and position_msec > 0 else fallback
-            if timestamp <= previous_timestamp:
-                timestamp = fallback
-            previous_timestamp = timestamp
+            frame_index += 1
+            if frame_index >= frame_count:
+                raise ArtifactValidationError("候选解码帧数超过 PTS 时间表")
+            timestamp = timeline.frame_time(frame_index)
             if timestamp + 1e-6 < start_sec:
                 continue
             if timestamp >= end_sec - 1e-9:
                 break
-            if timestamp + (0.5 / fps) < next_sample_sec:
+            if timestamp + 1e-9 < next_sample_sec:
                 continue
             timestamps.append(timestamp)
             frame_indices.append(frame_index)

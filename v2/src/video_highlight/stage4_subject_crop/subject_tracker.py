@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
+from video_highlight.common.frame_timeline import FrameTimeline
 from typing import TYPE_CHECKING, Any, Protocol
 
 import cv2
@@ -117,7 +118,8 @@ class CenterSubjectTracker:
 
     @staticmethod
     def _recommendation_at(
-        rows: list[dict[str, Any]], frame: int, frame_size: tuple[int, int]
+        rows: list[dict[str, Any]], frame: int, frame_size: tuple[int, int],
+        timeline: FrameTimeline | None = None,
     ) -> tuple[tuple[float, float], float]:
         """在同一镜头内线性插值 Qwen 构图中心；镜头无推荐时回退画面中心。"""
 
@@ -137,6 +139,8 @@ class CenterSubjectTracker:
             right_point = observation_composition_center(right)
             assert right_point is not None
             alpha = (frame - frames[left_index]) / max(1, frames[left_index + 1] - frames[left_index])
+            if timeline is not None:
+                alpha = timeline.interpolation_fraction(frame, frames[left_index], frames[left_index + 1])
             point = (
                 left_point[0] + alpha * (right_point[0] - left_point[0]),
                 left_point[1] + alpha * (right_point[1] - left_point[1]),
@@ -180,6 +184,7 @@ class CenterSubjectTracker:
         span_start: int,
         span_end: int,
         frame_size: tuple[int, int],
+        timeline: FrameTimeline | None = None,
     ) -> list[TrackPoint]:
         """按旧版主体点包围框插值，避免 v1-v3 产物语义发生变化。"""
 
@@ -202,6 +207,8 @@ class CenterSubjectTracker:
                 right_frame = int(right["frame"])
                 right_box = self._legacy_observation_box(right, frame_size)
                 alpha = (frame - left_frame) / max(1, right_frame - left_frame)
+                if timeline is not None:
+                    alpha = timeline.interpolation_fraction(frame, left_frame, right_frame)
                 box = [
                     left_box[index] + alpha * (right_box[index] - left_box[index])
                     for index in range(4)
@@ -220,7 +227,7 @@ class CenterSubjectTracker:
                 for point in primary_points
             )
             recommended_center, recommended_confidence = self._legacy_recommendation_at(
-                recommendation_rows, frame, frame_size
+                recommendation_rows, frame, frame_size, timeline
             )
             output.append(TrackPoint(
                 frame=frame,
@@ -242,7 +249,8 @@ class CenterSubjectTracker:
 
     @staticmethod
     def _legacy_recommendation_at(
-        rows: list[dict[str, Any]], frame: int, frame_size: tuple[int, int]
+        rows: list[dict[str, Any]], frame: int, frame_size: tuple[int, int],
+        timeline: FrameTimeline | None = None,
     ) -> tuple[tuple[float, float], float]:
         """只读取旧版显式 recommended_crop_center，不把主体点冒充构图中心。"""
 
@@ -264,6 +272,8 @@ class CenterSubjectTracker:
             alpha = (frame - frames[left_index]) / max(
                 1, frames[left_index + 1] - frames[left_index]
             )
+            if timeline is not None:
+                alpha = timeline.interpolation_fraction(frame, frames[left_index], frames[left_index + 1])
             point = (
                 left_point[0] + alpha * (right_point[0] - left_point[0]),
                 left_point[1] + alpha * (right_point[1] - left_point[1]),
@@ -274,13 +284,14 @@ class CenterSubjectTracker:
 
     def track(self, video_path: Path, interval: dict[str, Any], frame_size: tuple[int, int], scenes: list[dict[str, Any]], visualization_dir: Path | None = None) -> list[TrackPoint]:
         del video_path, visualization_dir
+        timeline = interval.get("_frame_timeline")
         output: list[TrackPoint] = []
         for span_start, span_end in interval_scene_spans(interval, scenes):
             legacy_rows = self._legacy_rows(interval, span_start, span_end)
             if legacy_rows:
                 output.extend(
                     self._track_legacy_span(
-                        legacy_rows, span_start, span_end, frame_size
+                        legacy_rows, span_start, span_end, frame_size, timeline
                     )
                 )
                 continue
@@ -299,7 +310,7 @@ class CenterSubjectTracker:
             anchor_frames = {int(row["frame"]) for row in rows}
             for frame in range(span_start, span_end):
                 recommended_center, recommended_confidence = self._recommendation_at(
-                    rows, frame, frame_size
+                    rows, frame, frame_size, timeline
                 )
                 normalized_center = (
                     recommended_center[0] / max(1.0, float(frame_size[0])),
@@ -349,7 +360,10 @@ class OpenCVSubjectTracker:
         capture = cv2.VideoCapture(str(video_path))
         if not capture.isOpened():
             raise ArtifactValidationError(f"OpenCV 无法打开视频: {video_path}")
-        capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+        for _ in range(start):
+            if not capture.grab():
+                capture.release()
+                raise ArtifactValidationError("光流起点前解码结束")
         previous_gray: np.ndarray | None = None
         previous_box: list[float] | None = None
         previous_points: np.ndarray | None = None

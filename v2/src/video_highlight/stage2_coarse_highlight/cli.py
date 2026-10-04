@@ -27,7 +27,7 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
     parser.add_argument("--api-key")
     parser.add_argument("--model")
     parser.add_argument("--backend", choices=["openai", "mock"])
-    parser.add_argument("--video-mode", choices=["url", "data_url"])
+    parser.add_argument("--video-mode", choices=["jpeg_sequence", "url", "data_url"])
     parser.add_argument("--url-template")
     parser.add_argument("--no-healthcheck", action="store_true")
     parser.add_argument("--resume", action="store_true")

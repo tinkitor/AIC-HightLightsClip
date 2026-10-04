@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
+from video_highlight.common.frame_timeline import FrameTimeline
+from video_highlight.common.timed_video import encode_timed_images
 import shutil
 import tempfile
 from typing import Any, Sequence
@@ -169,9 +171,17 @@ def _append_decision_panel(
     return np.vstack((image, panel))
 
 
-def _encode_images(frame_dir: Path, output_path: Path, fps: float) -> None:
+def _encode_images(frame_dir: Path, output_path: Path, fps: float,
+                   timeline: FrameTimeline | None = None, end_frame: int | None = None) -> None:
     images = sorted(frame_dir.glob("frame_*.jpg"))
     if not images:
+        return
+    if timeline is not None:
+        frames = [int(path.stem.split("_")[-1]) for path in images]
+        times = [timeline.frame_time(frame) for frame in frames]
+        end = timeline.frame_time(end_frame if end_frame is not None else frames[-1] + 1)
+        durations = [b - a for a, b in zip(times, times[1:] + [end])]
+        encode_timed_images(images, durations, output_path)
         return
     first = _read_image(images[0])
     if first is None:
@@ -209,6 +219,7 @@ def annotate_final_composition(
     target_ratio: tuple[float, float],
     config: dict[str, Any],
     source_fps: float,
+    frame_timeline: FrameTimeline | None = None,
 ) -> None:
     """第二遍补画构图候选、DP 结果、最终裁剪框及可比较的质量指标。"""
 
@@ -409,7 +420,14 @@ def annotate_final_composition(
         output_fps = min(source_fps if source_fps > 0 else 30.0, float(config.get("sample_fps", 2.0)))
         for frame_dir in touched_dirs:
             output_dir = frame_dir.parent if frame_dir.name == ".video_frames" else frame_dir
-            _encode_images(frame_dir, output_dir / "propagation.mp4", output_fps)
+            end_frame = None
+            if frame_timeline is not None:
+                # Directory names identify each half-open SAM2 scene span.
+                try:
+                    end_frame = int(output_dir.name.split("_")[-1])
+                except ValueError:
+                    end_frame = max(crop_by_frame) + 1
+            _encode_images(frame_dir, output_dir / "propagation.mp4", output_fps, frame_timeline, end_frame)
     for frame_dir in touched_dirs:
         if frame_dir.name == ".video_frames":
             shutil.rmtree(frame_dir, ignore_errors=True)
@@ -429,10 +447,14 @@ class PropagationVisualizer:
         output_dir: Path | None,
         source_fps: float,
         span_start: int,
+        frame_timeline: FrameTimeline | None = None,
+        span_end: int | None = None,
     ) -> None:
         self.config = config
         self.source_fps = source_fps if math.isfinite(source_fps) and source_fps > 0 else 30.0
         self.span_start = span_start
+        self.frame_timeline = frame_timeline
+        self.span_end = span_end
         self.enabled = bool(config.get("enabled", False)) and output_dir is not None
         self.save_images = bool(config.get("save_images", True))
         self.write_video = bool(config.get("write_video", False))
@@ -459,6 +481,13 @@ class PropagationVisualizer:
         if is_fallback and bool(self.config.get("always_save_fallback_frames", True)):
             return True
         sample_fps = float(self.config.get("sample_fps", 2.0))
+        if self.frame_timeline is not None:
+            origin = self.frame_timeline.frame_time(self.span_start)
+            current = self.frame_timeline.frame_time(frame) - origin
+            if frame <= self.span_start:
+                return True
+            previous = self.frame_timeline.frame_time(frame - 1) - origin
+            return math.floor(current * sample_fps + 1e-9) > math.floor(previous * sample_fps + 1e-9)
         # 用采样桶而不是 round(fps/sample_fps) 固定步长，可更准确处理 29.97 FPS。
         relative = max(0, frame - self.span_start)
         current_bucket = math.floor(relative * sample_fps / self.source_fps + 1e-9)
@@ -729,6 +758,12 @@ class PropagationVisualizer:
         images = sorted(frame_dir.glob("frame_*.jpg"))
         if not images:
             if self._video_frame_dir is not None:
+                shutil.rmtree(self._video_frame_dir, ignore_errors=True)
+            return
+        if self.frame_timeline is not None:
+            _encode_images(frame_dir, self.output_dir / "propagation.mp4", self.source_fps,
+                           self.frame_timeline, self.span_end)
+            if self._video_frame_dir is not None and not bool(self.config.get("annotate_composition", True)):
                 shutil.rmtree(self._video_frame_dir, ignore_errors=True)
             return
         first = _read_image(images[0])

@@ -9,6 +9,7 @@ from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import attach_frame_timeline
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +99,7 @@ class LoadedSegment:
             超过 ``max_frames``，加载阶段会均匀下采样，因此它不一定包含窗口内
             所有 2 FPS 粗采样帧。
         frame_paths: 与 ``samples`` 一一对应、顺序完全一致的采样 JPEG 绝对路径。
-            ``data_url`` 模式会读取并编码这些文件；``url`` 模式通常只传视频 URL，
+            ``jpeg_sequence`` 逐张直传这些文件，``data_url`` 会编码 MP4；``url`` 只传视频 URL，
             但仍保留路径供调试、校验或切换传输模式使用。
         audio_events: 只保留与片段区间相交的显著音频事件。记录中的时间戳仍是
             原视频绝对时间，便于和画面及 ASR 精确对齐。
@@ -191,6 +192,7 @@ def load_stage1_video(stage1_dir: str | Path, video_id: str) -> LoadedVideo:
     if not (root / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 1 视频没有成功标记: {root}")
     metadata = _read_json(root / "metadata.json")
+    attach_frame_timeline(metadata, root)
     if str(metadata.get("video_id")) != video_id:
         raise ArtifactValidationError(f"metadata.video_id 与目录名不一致: {root}")
     samples = read_jsonl(root / "sample_map.jsonl")

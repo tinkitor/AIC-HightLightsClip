@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl
+from video_highlight.common.frame_timeline import require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import attach_frame_timeline
 
 
 def read_json_object(path: str | Path) -> dict[str, Any]:
@@ -40,7 +42,9 @@ def load_video_inputs(
         raise ArtifactValidationError(f"Stage 1 视频没有成功标记: {stage1_video}")
     if not (stage2_video / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 2 视频没有成功标记: {stage2_video}")
+    require_pts_success(stage2_video)
     metadata = read_json_object(stage1_video / "metadata.json")
+    attach_frame_timeline(metadata, stage1_video)
     if str(metadata.get("video_id")) != video_id:
         raise ArtifactValidationError(f"metadata.video_id 与目录不一致: {stage1_video}")
     scenes = read_jsonl(stage1_video / "scenes.jsonl")

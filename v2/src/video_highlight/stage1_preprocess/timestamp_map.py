@@ -6,7 +6,7 @@ import math
 
 
 class FrameClock:
-    """优先使用解码器 PTS，异常时退化为 frame/fps。"""
+    """历史兼容工具；生产管线使用 FrameTimeline，禁止以此替代 PTS 表。"""
 
     def __init__(self, fps: float) -> None:
         if not math.isfinite(fps) or fps <= 0:

@@ -7,7 +7,7 @@
 
 1. 从 Stage 1 目录读取低帧率帧序列、原始时间戳和音频时间线；
 2. 将视觉时间、音频事件、声学强度和 ASR 组织成紧凑文本上下文；
-3. 根据配置构建 ``url`` 或 ``data_url`` 视频载荷；
+3. 默认构建携带 PTS 的 ``jpeg_sequence`` 视频载荷，也支持 URL 和 MP4；
 4. 调用 Qwen3.5-4B，并将原始响应保存为可追踪记录；
 5. 把模型返回的相对片段时间转换成原视频绝对时间；
 6. 融合语义、事件、音频、质量和稳定性分数；
@@ -24,12 +24,14 @@ Stage 2 采用两级持久化：每完成一个片段就更新视频临时目录
 
 from __future__ import annotations
 
+import json
 import shutil
 import traceback
 from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl, write_json, write_jsonl
+from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.hashing import mapping_sha256
 from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
@@ -39,13 +41,13 @@ from video_highlight.contracts.schema_versions import STAGE2_SCHEMA_VERSION
 from .candidate_merger import merge_candidates
 from .multimodal_context import build_multimodal_context
 from .prompt_builder import build_prompts,OUTPUT_SCHEMA_OPENAI
-from .qwen_adapter import QwenBackend, build_backend
+from .qwen_adapter import QwenBackend, build_backend, video_request_extra_body
 from .response_parser import ResponseParseError, parse_response
 from .score_fusion import build_candidate
 from .segment_loader import LoadedSegment, list_stage1_video_ids, load_segment, load_stage1_video
 from .subject_hint import build_subject_hints
 from .validators import validate_stage2_artifacts
-from .video_payload import prepare_video_payload
+from .video_payload import prepare_video_payload, transport_version
 
 
 def _load_existing(path: Path) -> list[dict[str, Any]]:
@@ -112,11 +114,14 @@ def _request_segment(
     """
     # 文本上下文只包含经过限量的时间线，避免过长音频特征挤占模型上下文。
     context = build_multimodal_context(segment, config.get("context", {}))
-    # visual_fps 同时用于提示模型理解帧间间隔，并用于 data_url 视频编码。
-    visual_fps = float(config.get("video_input", {}).get("fps", 2.0))
+    # 限帧后仅报告实际平均采样密度；每张图的时刻以 PTS 时间线为准。
+    visual_fps = len(segment.samples) / segment.duration_sec
     system_prompt, user_prompt = build_prompts(segment, context, prompt_config, visual_fps)
-    # url 模式仅构造外部 URL；data_url 模式会把 Stage 1 JPEG 编为临时 MP4。
+    # 默认直接传 JPEG 和 PTS；兼容模式可构造外部 URL 或临时 MP4。
     data_payload = prepare_video_payload(segment, config.get("video_input", {}), work_dir / "encoded_segments")
+    extra_body = video_request_extra_body(
+        config.get("generation", {}).get("extra_body"), data_payload.media_io_kwargs
+    )
     # descriptor 用于复现实验，但 payload.descriptor 有意排除了体积很大的 Base64 正文。
     requests_descriptor = {
         "schema_version": STAGE2_SCHEMA_VERSION,
@@ -127,6 +132,8 @@ def _request_segment(
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "video": data_payload.descriptor,
+        "mm_processor_kwargs": extra_body["mm_processor_kwargs"],
+        "media_io_kwargs": extra_body.get("media_io_kwargs", {}),
         "context_counts": {
             "frames": context["selected_frame_count"],
             "audio_events": context["audio_event_count"],
@@ -134,6 +141,10 @@ def _request_segment(
             "asr_segments": context["asr_segment_count"],
         },
     }
+    # Persist the effective parameters before HTTP; preprocessing failures have
+    # no model response and otherwise leave no request record for diagnosis.
+    if bool(config.get("runtime", {}).get("persist_request_descriptors", True)):
+        write_json(work_dir / "last_request_descriptor.json", requests_descriptor)
     raw_records: list[dict[str, Any]] = []
     parse_retries = int(config.get("parsing", {}).get("retries", 1))
     for attempt_retry_times in range(parse_retries + 1):
@@ -142,7 +153,9 @@ def _request_segment(
         if attempt_retry_times:
             prompt += "\n\n上一次响应无法解析。请重新检查字段类型，并且只返回一个合法 JSON 对象。"
         # backend 只封装 OpenAI 请求，不涉及本地模型权重或 vLLM 生命周期。
-        response = backend.analyze(system_prompt, prompt, data_payload.content_item,response_format=OUTPUT_SCHEMA_OPENAI)
+        response = backend.analyze(system_prompt, prompt, data_payload.content_item,
+                                   response_format=OUTPUT_SCHEMA_OPENAI,
+                                   media_io_kwargs=data_payload.media_io_kwargs)
         # 保存模型原文、finish_reason 和 token usage，便于定位解析失败或截断问题。
         raw_record = {
             "schema_version": STAGE2_SCHEMA_VERSION,
@@ -195,8 +208,13 @@ def process_video(
     - 正式目录存在但没有成功标记：不自动信任，需显式覆盖。
     """
     final_dir = videos_output_dir / video_id
+    expected_transport = transport_version(config.get("video_input", {}))
     # 视频级恢复优先判断成功标记；命中后不会重新访问 vLLM。
-    if resume and (final_dir / "_SUCCESS.json").is_file():
+    if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
+        require_pts_success(final_dir)
+        success = json.loads((final_dir / "_SUCCESS.json").read_text(encoding="utf-8"))
+        if success.get("transport_version") != expected_transport:
+            raise ArtifactValidationError(f"Stage 2 旧结果的视频传输版本不匹配，请使用 --overwrite: {final_dir}")
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     work_dir = videos_output_dir / f".{video_id}.inprogress"
     if overwrite:
@@ -209,7 +227,15 @@ def process_video(
     elif work_dir.exists() and not resume:
         # 未明确恢复时不读取部分结果，避免混用不同配置下的大模型响应。
         raise ArtifactValidationError(f"发现未完成目录，请使用 --resume 或 --overwrite: {work_dir}")
+    if resume and work_dir.exists():
+        marker = work_dir / "timebase.json"
+        if not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")).get("timebase_version") != TIMELINE_VERSION:
+            raise ArtifactValidationError(f"旧 Stage 2 临时结果未使用 PTS，请使用 --overwrite: {work_dir}")
+        if json.loads(marker.read_text(encoding="utf-8")).get("transport_version") != expected_transport:
+            raise ArtifactValidationError(f"Stage 2 临时结果的视频传输版本不匹配，请使用 --overwrite: {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
+    write_json(work_dir / "timebase.json", {"timebase_version": TIMELINE_VERSION,
+                                          "transport_version": expected_transport})
 
     # 恢复运行只加载临时目录；完整视频已经在上面的 _SUCCESS 分支直接跳过。
     requests = _load_existing(work_dir / "requests.jsonl") if resume else []
@@ -296,6 +322,8 @@ def process_video(
         validation=validation,
     )
     # 成功标记写入临时目录后，才执行目录级提交。
+    success["timebase_version"] = TIMELINE_VERSION
+    success["transport_version"] = expected_transport
     write_json(work_dir / "_SUCCESS.json", success)
     if bool(config.get("video_input", {}).get("keep_encoded_video", False)) is False:
         # Base64 模式默认不保留中间 MP4；请求描述和模型结果仍完整保留。

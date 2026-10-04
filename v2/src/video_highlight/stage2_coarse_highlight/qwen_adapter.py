@@ -3,10 +3,36 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from video_highlight.common.exceptions import ExternalToolError
+
+
+def video_request_extra_body(configured: dict[str, Any] | None,
+                             media_io_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Disable HF resampling of arrays already sampled by vLLM's loader.
+
+    vLLM retains the source total_num_frames, FPS and frame indices. Using that
+    source count to index the shorter decoded array again can go out of bounds.
+    Preserve the sampling FPS for legacy MP4 requests. JPEG requests carry
+    their exact timestamp clock in media metadata and need no sampling kwargs.
+    """
+    extra = deepcopy(configured or {})
+    processor_kwargs = dict(extra.get("mm_processor_kwargs") or {})
+    processor_kwargs["do_sample_frames"] = False
+    if media_io_kwargs:
+        media = deepcopy(extra.get("media_io_kwargs") or {})
+        for modality, values in media_io_kwargs.items():
+            media[modality] = {**media.get(modality, {}), **deepcopy(values)}
+        extra["media_io_kwargs"] = media
+        # The JPEG payload carries its own exact clock; sampling FPS/count
+        # kwargs have no role in HF processing of these preselected frames.
+        processor_kwargs.pop("fps", None)
+        processor_kwargs.pop("num_frames", None)
+    extra["mm_processor_kwargs"] = processor_kwargs
+    return extra
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +58,8 @@ class ModelResponse:
 class QwenBackend(Protocol):
     def healthcheck(self) -> None: ...
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None) -> ModelResponse: ...
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse: ...
 
 
 class OpenAIQwenBackend(QwenBackend):
@@ -60,7 +87,8 @@ class OpenAIQwenBackend(QwenBackend):
         if self.model not in identifiers:
             raise ExternalToolError(f"vLLM 未暴露配置模型 {self.model!r}，当前模型: {sorted(identifiers)}")
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None) -> ModelResponse:
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse:
         parameters: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -75,8 +103,10 @@ class OpenAIQwenBackend(QwenBackend):
             parameters["response_format"] = response_format
         elif self.generation_config.get("response_format"):
             parameters["response_format"] = self.generation_config["response_format"]
-        if self.generation_config.get("extra_body"):
-            parameters["extra_body"] = self.generation_config["extra_body"]
+        if video_item.get("type") == "video_url":
+            parameters["extra_body"] = video_request_extra_body(self.generation_config.get("extra_body"), media_io_kwargs)
+        elif self.generation_config.get("extra_body"):
+            parameters["extra_body"] = deepcopy(self.generation_config["extra_body"])
         try:
             response = self.client.chat.completions.create(**parameters)
         except Exception as error:
@@ -136,8 +166,9 @@ class MockQwenBackend(QwenBackend):
     def healthcheck(self) -> None:
         return None
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None) -> ModelResponse:
-        del system_prompt, user_prompt, video_item
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse:
+        del system_prompt, user_prompt, video_item, media_io_kwargs
         result = {
             "has_highlight": True,
             "candidates": [

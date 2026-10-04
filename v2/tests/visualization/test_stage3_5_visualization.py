@@ -18,6 +18,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.stage3_5_subject_point.frame_sampler import SampledFrame
 from video_highlight.visualization.stage3_5 import (
@@ -180,11 +181,12 @@ class PipelineTests(unittest.TestCase):
             source.write_bytes(b"placeholder")
             write_json(stage1_video / "metadata.json", {
                 "video_id": "0", "source_path": str(source), "fps": 10.0,
-                "frame_count": 20, "width": 320, "height": 180,
+                "frame_count": 20, "duration_sec": 2.0, "width": 320, "height": 180,
                 "targetRatioWH": [9, 16],
             })
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
-            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success"})
+            FrameTimeline(np.arange(21) / 10).save(stage1_video / "frame_timeline.npz")
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
+            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_5_video / "subject_observations.jsonl", [observation()])
             write_jsonl(stage3_5_video / "requests.jsonl", [{
                 "response_id": "response-1",
@@ -237,10 +239,11 @@ class PipelineTests(unittest.TestCase):
             source.write_bytes(b"placeholder")
             write_json(stage1_video / "metadata.json", {
                 "video_id": "0", "source_path": str(source), "fps": 10.0,
-                "frame_count": 20, "width": 320, "height": 180,
+                "frame_count": 20, "duration_sec": 2.0, "width": 320, "height": 180,
             })
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
-            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success"})
+            FrameTimeline(np.arange(21) / 10).save(stage1_video / "frame_timeline.npz")
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
+            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_5_video / "subject_points.jsonl", [v1_observation()])
             write_jsonl(stage3_5_video / "enriched_intervals.jsonl", [{
                 "schema_version": "stage3.5.v1",
@@ -277,10 +280,11 @@ class PipelineTests(unittest.TestCase):
             source.write_bytes(b"placeholder")
             write_json(stage1_video / "metadata.json", {
                 "video_id": "0", "source_path": str(source), "fps": 10.0,
-                "frame_count": 20, "width": 320, "height": 180,
+                "frame_count": 20, "duration_sec": 2.0, "width": 320, "height": 180,
             })
-            write_json(stage1_video / "_SUCCESS.json", {"status": "success"})
-            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success"})
+            FrameTimeline(np.arange(21) / 10).save(stage1_video / "frame_timeline.npz")
+            write_json(stage1_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
+            write_json(stage3_5_video / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             write_jsonl(stage3_5_video / "subject_points.jsonl", [])
             manifest = visualize_stage3_5_video(
                 root / "stage1", root / "stage3_5", root / "visualization", "0"

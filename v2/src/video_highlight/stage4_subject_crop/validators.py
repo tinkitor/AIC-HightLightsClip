@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl
+from video_highlight.common.frame_timeline import require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import attach_frame_timeline
 
 
 def _read_object(path: Path) -> dict[str, Any]:
@@ -46,9 +48,11 @@ def load_video_inputs(
         raise ArtifactValidationError(f"Stage 1 视频没有成功标记: {stage1_video}")
     if not (stage3_5_video / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 3.5 视频没有成功标记: {stage3_5_video}")
+    require_pts_success(stage3_5_video)
     metadata = _read_object(stage1_video / "metadata.json")
+    timeline = attach_frame_timeline(metadata, stage1_video)
     # 当切换环境后，视频路径发生改变，此时默认使用配置文件路径，默认mp4
-    if not Path(metadata["source_path"]).is_file():
+    if not Path(metadata["source_path"]).is_file() and project_paths_config.get("video_root"):
         metadata["source_path"] = str(Path(project_paths_config["video_root"]) / (video_id + ".mp4"))
     scenes = read_jsonl(stage1_video / "scenes.jsonl")
     intervals = read_jsonl(stage3_5_video / "enriched_intervals.jsonl")
@@ -136,6 +140,7 @@ def load_video_inputs(
     frame_count = int(metadata["frame_count"])
     previous_end = -1
     for interval in intervals:
+        interval["_frame_timeline"] = timeline
         start, end = int(interval["start_frame"]), int(interval["end_frame"])
         if str(interval.get("video_id")) != video_id or not (0 <= start < end <= frame_count):
             raise ArtifactValidationError(f"Stage 3.5 区间非法: {interval.get('interval_id')}")
@@ -158,6 +163,8 @@ def load_video_inputs(
         for observation in rows:
             if not start <= int(observation["frame"]) < end:
                 raise ArtifactValidationError(f"Stage 3.5 主体观察不属于区间: {interval_id}/{observation['frame']}")
+            if "timestamp_sec" in observation and abs(float(observation["timestamp_sec"]) - timeline.frame_time(int(observation["frame"]))) > 1e-6:
+                raise ArtifactValidationError(f"Stage 3.5 观察时间与 PTS 不一致，请重跑 Stage 3.5: {interval_id}")
     if observations_by_interval:
         raise ArtifactValidationError(f"Stage 3.5 主体观察引用未知区间: {sorted(observations_by_interval)}")
     return metadata, scenes, intervals

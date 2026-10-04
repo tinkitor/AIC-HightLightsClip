@@ -32,6 +32,8 @@ import numpy as np
 
 from video_highlight.common.atomic_io import read_jsonl, write_json
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import attach_frame_timeline, require_pts_success
+from video_highlight.common.timed_video import encode_timed_images
 from video_highlight.stage3_5_subject_point.frame_sampler import SampledFrame, sample_interval
 
 
@@ -988,7 +990,9 @@ def visualize_stage3_5_video(
         raise ArtifactValidationError(f"Stage 1 视频没有成功标记: {stage1_video}")
     if not (stage3_5_video / "_SUCCESS.json").is_file():
         raise ArtifactValidationError(f"Stage 3.5 视频没有成功标记: {stage3_5_video}")
+    require_pts_success(stage3_5_video)
     metadata = _read_object(stage1_video / "metadata.json")
+    timeline = attach_frame_timeline(metadata, stage1_video)
     rows, schema_version, observation_artifact = _load_versioned_observations(
         stage3_5_video
     )
@@ -1040,12 +1044,15 @@ def visualize_stage3_5_video(
                 max_side=max_side,
                 decoder=decoder,
                 ffmpeg_bin=ffmpeg_bin,
+                timeline=timeline,
             )
             interval_dir = video_output / _safe_component(interval_id)
             if save_images:
                 interval_dir.mkdir(parents=True, exist_ok=True)
             writer: cv2.VideoWriter | None = None
             temporary_video: Path | None = None
+            timed_directory = tempfile.TemporaryDirectory(prefix="stage3-5-pts-") if write_video and not preview_fps else None
+            timed_paths: list[Path] = []
             rendered_size: tuple[int, int] | None = None
             output_video = interval_dir / (
                 "qwen_subject_points.mp4" if is_v1 else "qwen_composition.mp4"
@@ -1091,7 +1098,11 @@ def visualize_stage3_5_video(
                         )
                         _write_jpeg(image_path, rendered, jpeg_quality)
                         image_count += 1
-                    if write_video:
+                    if timed_directory is not None:
+                        image_path = Path(timed_directory.name) / f"frame_{sample.frame:08d}.jpg"
+                        _write_jpeg(image_path, rendered, jpeg_quality)
+                        timed_paths.append(image_path)
+                    elif write_video:
                         current_size = rendered.shape[1], rendered.shape[0]
                         if writer is None:
                             interval_dir.mkdir(parents=True, exist_ok=True)
@@ -1118,6 +1129,11 @@ def visualize_stage3_5_video(
                             if isinstance(target, dict)
                             and _normalized_point(target.get("subject_point")) is not None
                         )
+                if timed_directory is not None and timed_paths:
+                    times = [timeline.frame_time(frame) for frame in frames]
+                    end_frame = int(interval_info.get("end_frame", frames[-1] + 1))
+                    durations = [b - a for a, b in zip(times, times[1:] + [timeline.frame_time(end_frame)])]
+                    encode_timed_images(timed_paths, durations, output_video, {"ffmpeg_bin": ffmpeg_bin})
             except Exception:
                 if temporary_video is not None:
                     temporary_video.unlink(missing_ok=True)
@@ -1125,6 +1141,8 @@ def visualize_stage3_5_video(
             finally:
                 if writer is not None:
                     writer.release()
+                if timed_directory is not None:
+                    timed_directory.cleanup()
             if temporary_video is not None:
                 output_video.unlink(missing_ok=True)
                 shutil.move(str(temporary_video), str(output_video))
