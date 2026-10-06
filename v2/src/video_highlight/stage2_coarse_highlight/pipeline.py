@@ -371,7 +371,7 @@ def run_stage2(
     videos_output.mkdir(parents=True, exist_ok=True)
     # 只选择 Stage 1 已带视频级成功标记的目录。
     available_ids = list_stage1_video_ids(stage1_root)
-    selected_ids = [value for value in available_ids if not video_ids or value in video_ids]
+    selected_ids = sorted([value for value in available_ids if not video_ids or value in video_ids],key=lambda v_id: int(v_id))
     if limit is not None:
         selected_ids = selected_ids[:limit]
     if not selected_ids:
