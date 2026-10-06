@@ -30,5 +30,5 @@ user_template: |-
 
   请综合视觉内容、事件完整性和音频变化进行召回判断，选出可能的多个高光片段，粗略的高光片段中应该尽量减少明显的无价值镜头。
   每个高光的start_offset_sec 与 end_offset_sec 必须相对于本片段开头，范围在 [0, {segment_duration_sec}] 内。
-  如果没有明显高光，has_highlight=false，candidates为空数组。
+  如果没有明显高光，则将给定视频片段中的最需要保留的画面作为高光返回。
   summary 和 reason 必须简短。只返回一个紧凑 JSON 对象，不要输出多余空白或换行。
