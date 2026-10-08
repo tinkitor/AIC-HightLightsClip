@@ -17,6 +17,11 @@ def validate_config(config: dict[str, Any]) -> None:
         for key in ("base_url", "api_key", "model"):
             if not str(config["api"].get(key, "")).strip():
                 raise ArtifactValidationError(f"api.{key} 不能为空")
+    video_workers = config["runtime"].get("video_workers", 2)
+    if isinstance(video_workers, bool) or not isinstance(video_workers, int):
+        raise ArtifactValidationError("runtime.video_workers 必须是正整数")
+    if video_workers < 1:
+        raise ArtifactValidationError("runtime.video_workers 必须大于等于 1")
 
 
 def validate_candidates(candidates: list[dict[str, Any]], duration_sec: float) -> None:

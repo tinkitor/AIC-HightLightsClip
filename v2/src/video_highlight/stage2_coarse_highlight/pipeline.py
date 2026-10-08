@@ -26,15 +26,15 @@ from __future__ import annotations
 
 import json
 import shutil
-import traceback
 from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl, write_json, write_jsonl
+from video_highlight.common.video_workers import run_video_tasks
 from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.hashing import mapping_sha256
-from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
+from video_highlight.common.manifest import success_record, utc_now_iso
 from video_highlight.common.runtime import Timer
 from video_highlight.contracts.schema_versions import STAGE2_SCHEMA_VERSION
 
@@ -46,7 +46,7 @@ from .response_parser import ResponseParseError, parse_response
 from .score_fusion import build_candidate
 from .segment_loader import LoadedSegment, list_stage1_video_ids, load_segment, load_stage1_video
 from .subject_hint import build_subject_hints
-from .validators import validate_stage2_artifacts
+from .validators import validate_config, validate_stage2_artifacts
 from .video_payload import prepare_video_payload, transport_version
 
 
@@ -364,6 +364,7 @@ def run_stage2(
     Returns:
         包含模型、接口地址、输入模式和成功/跳过/失败数量的批次摘要。
     """
+    validate_config(config)
     # 固化上下游绝对路径，避免运行期间工作目录变化导致读取不同产物。
     stage1_root = Path(stage1_dir).resolve()
     stage2_root = Path(output_dir).resolve()
@@ -381,8 +382,7 @@ def run_stage2(
     if bool(config.get("api", {}).get("healthcheck_on_start", True)):
         # 健康检查同时确认服务可达且配置模型名确实由 vLLM 暴露。
         backend.healthcheck()
-    manifest: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
+    video_workers = int(config["runtime"].get("video_workers", 2))
     # 保存配置和提示词快照；API Key 在落盘前被统一脱敏。
     write_json(stage2_root / "resolved_config.json", _redacted_config(config))
     write_json(stage2_root / "resolved_prompts.json", prompt_config)
@@ -396,33 +396,37 @@ def run_stage2(
         "base_url": config.get("api", {}).get("base_url"),
         "video_input_mode": config.get("video_input", {}).get("mode"),
         "selected_video_count": len(selected_ids),
+        "video_workers": min(video_workers, len(selected_ids)),
     }
     write_json(stage2_root / "run_manifest.json", run_info)
-    for position, video_id in enumerate(selected_ids, start=1):
-        if logger:
-            logger.info("[%d/%d] Stage 2 处理 video_id=%s", position, len(selected_ids), video_id)
-        try:
-            # 每个视频拥有独立临时目录和异常边界。
-            record = process_video(
-                stage1_root, video_id, videos_output, backend, config, prompt_config, resume, overwrite
-            )
-            manifest.append(record)
-        except Exception as error:
-            # 保留完整堆栈，网络、编码、解析和契约错误均可区分定位。
-            failure = failure_record(video_id, error)
-            failure["traceback"] = traceback.format_exc()
-            failures.append(failure)
-            manifest.append(failure)
-            if logger:
-                logger.exception("Stage 2 video_id=%s 处理失败", video_id)
-            if strict:
-                # 严格模式退出前仍持久化已经得到的批次状态。
-                write_jsonl(stage2_root / "manifest.jsonl", manifest)
-                write_jsonl(stage2_root / "failures.jsonl", failures)
-                raise
-        # 每完成一个视频就更新清单，外部监控无需等待整批结束。
+
+    def persist_batch(
+        manifest: list[dict[str, Any]], failures: list[dict[str, Any]]
+    ) -> None:
         write_jsonl(stage2_root / "manifest.jsonl", manifest)
         write_jsonl(stage2_root / "failures.jsonl", failures)
+
+    def process_one(video_id: str) -> dict[str, Any]:
+        return process_video(
+            stage1_root,
+            video_id,
+            videos_output,
+            backend,
+            config,
+            prompt_config,
+            resume,
+            overwrite,
+        )
+
+    manifest, failures = run_video_tasks(
+        selected_ids,
+        max_workers=video_workers,
+        task=process_one,
+        strict=strict,
+        persist=persist_batch,
+        logger=logger,
+        stage_label="Stage 2",
+    )
     # 只有零失败批次才生成阶段级成功标记；单视频成功标记不受其他视频影响。
     summary = {
         **run_info,

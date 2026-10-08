@@ -13,17 +13,17 @@ Stage 3 可能已把边界细化到任意原始帧，复用旧粗采样会造成
 from __future__ import annotations
 
 import shutil
-import traceback
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from video_highlight.common.atomic_io import write_json, write_jsonl
+from video_highlight.common.video_workers import run_video_tasks
 from video_highlight.common.frame_timeline import TIMELINE_VERSION, require_pts_success
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.frame_timeline import FrameTimeline, timeline_from_metadata
 from video_highlight.common.hashing import mapping_sha256
-from video_highlight.common.manifest import failure_record, success_record, utc_now_iso
+from video_highlight.common.manifest import success_record, utc_now_iso
 from video_highlight.common.runtime import Timer
 from video_highlight.contracts.schema_versions import STAGE3_5_SCHEMA_VERSION
 
@@ -272,7 +272,7 @@ def process_video(stage1_dir: Path, stage3_dir: Path, video_id: str, videos_outp
 def run_stage3_5(stage1_dir: str | Path, stage3_dir: str | Path, output_dir: str | Path, config: dict[str, Any], project_paths_config:dict[str, Any] | None = None,
                  video_ids: set[str] | None = None, limit: int | None = None, resume: bool = False,
                  overwrite: bool = False, strict: bool = False, logger: Any = None) -> dict[str, Any]:
-    """批量入口；模型客户端只构建一次，并在所有视频之间复用连接。"""
+    """批量入口；视频间有界并发，单视频内部仍按采样时间顺序处理。"""
 
     validate_config(config)
     project_paths_config = project_paths_config or {}
@@ -290,6 +290,7 @@ def run_stage3_5(stage1_dir: str | Path, stage3_dir: str | Path, output_dir: str
     backend = None if mode == "passthrough" else build_backend(config)
     if backend is not None and bool(config["api"].get("healthcheck_on_start", True)):
         backend.healthcheck()
+    video_workers = int(config["runtime"].get("video_workers", 4))
     run_info = {
         "schema_version": STAGE3_5_SCHEMA_VERSION,
         "started_at": utc_now_iso(),
@@ -299,30 +300,38 @@ def run_stage3_5(stage1_dir: str | Path, stage3_dir: str | Path, output_dir: str
         "backend": None if mode == "passthrough" else config["runtime"].get("backend", "openai"),
         "config_sha256": mapping_sha256(config),
         "selected_video_count": len(selected),
+        "video_workers": min(video_workers, len(selected)),
     }
     write_json(output_root / "resolved_config.json", deepcopy(config))
     write_json(output_root / "run_manifest.json", run_info)
-    manifest: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    for position, video_id in enumerate(selected, start=1):
-        if logger:
-            logger.info("[%d/%d] Stage 3.5 处理 video_id=%s mode=%s", position, len(selected), video_id, mode)
-        try:
-            record = process_video(stage1_root, stage3_root, video_id, videos_output, backend, config, project_paths_config,resume, overwrite)
-        except Exception as error:
-            record = failure_record(video_id, error)
-            record["traceback"] = traceback.format_exc()
-            failures.append(record)
-            if logger:
-                logger.exception("Stage 3.5 video_id=%s 处理失败", video_id)
-            if strict:
-                manifest.append(record)
-                write_jsonl(output_root / "manifest.jsonl", manifest)
-                write_jsonl(output_root / "failures.jsonl", failures)
-                raise
-        manifest.append(record)
+    def persist_batch(
+        manifest: list[dict[str, Any]], failures: list[dict[str, Any]]
+    ) -> None:
         write_jsonl(output_root / "manifest.jsonl", manifest)
         write_jsonl(output_root / "failures.jsonl", failures)
+
+    def process_one(video_id: str) -> dict[str, Any]:
+        return process_video(
+            stage1_root,
+            stage3_root,
+            video_id,
+            videos_output,
+            backend,
+            config,
+            project_paths_config,
+            resume,
+            overwrite,
+        )
+
+    manifest, failures = run_video_tasks(
+        selected,
+        max_workers=video_workers,
+        task=process_one,
+        strict=strict,
+        persist=persist_batch,
+        logger=logger,
+        stage_label=f"Stage 3.5 ({mode})",
+    )
     summary = {
         **run_info,
         "finished_at": utc_now_iso(),

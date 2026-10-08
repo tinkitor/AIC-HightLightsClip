@@ -123,7 +123,8 @@ class MockPipelineTests(unittest.TestCase):
             write_json(video_dir / "_SUCCESS.json", {"status": "success", "timebase_version": "pts.v1"})
             config = {
                 "api": {"healthcheck_on_start": False, "model": "mock", "base_url": "mock"},
-                "runtime": {"backend": "mock", "persist_request_descriptors": True, "persist_raw_responses": True},
+                "generation": {},
+                "runtime": {"backend": "mock", "video_workers": 2, "persist_request_descriptors": True, "persist_raw_responses": True},
                 "video_input": {"mode": "jpeg_sequence"},
                 "context": {"max_frames": 64},
                 "parsing": {"retries": 0, "clamp_out_of_range_times": True},

@@ -119,6 +119,8 @@ Stage 2 通过已经部署好的 vLLM OpenAI 兼容接口调用
 `QuantTrio/Qwen3.5-4B-AWQ`，项目中不包含模型加载或 vLLM 部署代码。
 服务地址、模型名、API Key、超时、生成参数和视频传输模式均位于
 `configs/stage2/qwen3_5_4b.yaml`。
+`runtime.video_workers` 控制视频级并发，默认值为 2；同一视频内的分析片段仍按顺序
+请求，视频临时目录相互隔离，批次清单由主线程按输入顺序统一写入。
 
 当前默认服务配置为：
 
@@ -264,6 +266,9 @@ Stage 3.5 读取 Stage 3 最终高光区间，并从 Stage 1 读取源视频路�
 `crop_anchor`、`targets[{grounding_phrase, point, primary}]` 和一句 `reason`；
 坐标均使用 0..1000 的整数。单帧根对象和最多 4 个目标可显著降低小模型复制数组项或
 持续复读的概率。
+
+`runtime.video_workers` 控制视频级并发，默认值为 4；单个视频内部仍逐帧串行请求，
+因此不会改变观察时间顺序或现有视频级断点恢复语义。
 
 解析器会把该精简响应展开为现有 `stage3.5.v3` 持久化契约：本地生成 `target_id`，
 把 `point` 映射为 `subject_point/focus_point`，派生 `group_mode`、

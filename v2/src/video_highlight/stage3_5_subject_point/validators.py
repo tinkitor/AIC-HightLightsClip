@@ -70,6 +70,11 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ArtifactValidationError("精简 Stage 3.5 响应协议仅支持 runtime.use_batch=false")
     if int(config["runtime"].get("batch_size", 1)) != 1:
         raise ArtifactValidationError("精简 Stage 3.5 响应协议要求 runtime.batch_size=1")
+    video_workers = config["runtime"].get("video_workers", 4)
+    if isinstance(video_workers, bool) or not isinstance(video_workers, int):
+        raise ArtifactValidationError("runtime.video_workers 必须是正整数")
+    if video_workers < 1:
+        raise ArtifactValidationError("runtime.video_workers 必须大于等于 1")
     sample_fps = float(config["sampling"].get("fps", 2.0))
     if not math.isfinite(sample_fps) or sample_fps <= 0:
         raise ArtifactValidationError("sampling.fps 必须是正有限数")

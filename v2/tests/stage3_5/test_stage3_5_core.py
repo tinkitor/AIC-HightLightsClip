@@ -34,7 +34,7 @@ def passthrough_config() -> dict:
         "generation": {},
         "sampling": {"fps": 2.0, "jpeg_quality": 85, "max_side": 1024},
         "parsing": {"retries": 0},
-        "runtime": {"mode": "passthrough", "backend": "openai"},
+        "runtime": {"mode": "passthrough", "backend": "openai", "video_workers": 2},
     }
 
 

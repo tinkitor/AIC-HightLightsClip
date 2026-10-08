@@ -33,5 +33,7 @@ parsing:
 runtime:
   mode: predict
   backend: openai
+  # 视频之间并发；同一视频的采样帧仍按时间顺序逐帧请求。
+  video_workers: 4
   use_batch: false
   batch_size: 1
