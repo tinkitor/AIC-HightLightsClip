@@ -115,6 +115,10 @@ def probe_video(
         "rotation": rotation,
         "video_codec": video.get("codec_name"),
         "pixel_format": video.get("pix_fmt"),
+        "color_range": video.get("color_range"),
+        "color_space": video.get("color_space"),
+        "color_primaries": video.get("color_primaries"),
+        "color_transfer": video.get("color_transfer"),
         "has_audio": bool(audio_streams),
         "audio_streams": [
             {

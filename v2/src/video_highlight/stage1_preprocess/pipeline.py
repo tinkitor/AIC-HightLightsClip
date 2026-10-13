@@ -44,6 +44,7 @@ from .audio.event_adapter import detect_audio_events
 from .audio.extractor import extract_audio
 from .audio.timeline_builder import build_audio_timeline
 from .coarse_sampler import sample_video
+from .decode_source import compatible_decode_source
 from .scene_detector import detect_scenes
 from .segment_planner import plan_segments
 from .validators import validate_index_rows, validate_stage1_artifacts
@@ -290,21 +291,25 @@ def process_video(
                 "_frame_timeline": timeline,
             })
             scene_config = config.get("scene_detection", {})
-            # 第三步：正常模式调用 PySceneDetect；关闭时仍生成全视频单镜头契约。
-            scenes = (
-                detect_scenes(video_id, video_path, scene_config, timeline)
-                if bool(scene_config.get("enabled", True))
-                else _single_scene(video_id, metadata)
-            )
-            # 第四步：顺序解码保证 original_frame 与实际解码顺序一致，同时落盘图片。
-            samples, decode_stats = sample_video(
-                video_id,
-                video_path,
-                work_dir / "coarse_frames",
-                scenes,
-                metadata,
-                config.get("sampling", {}),
-            )
+            # 镜头检测也读取 BGR，必须与粗采样共用经过验证的兼容输入。
+            with compatible_decode_source(
+                video_path, metadata, timeline, work_dir,
+                ffmpeg_bin=str(config.get("ffmpeg_bin", "ffmpeg")),
+                ffprobe_bin=str(config.get("ffprobe_bin", "ffprobe")),
+            ) as decode_path:
+                scenes = (
+                    detect_scenes(video_id, decode_path, scene_config, timeline)
+                    if bool(scene_config.get("enabled", True))
+                    else _single_scene(video_id, metadata)
+                )
+                samples, decode_stats = sample_video(
+                    video_id,
+                    decode_path,
+                    work_dir / "coarse_frames",
+                    scenes,
+                    metadata,
+                    config.get("sampling", {}),
+                )
             metadata["decode_stats"] = decode_stats
             # 第五步：分析窗口可以跨短镜头，但会优先在邻近镜头边界处结束。
             segments = plan_segments(

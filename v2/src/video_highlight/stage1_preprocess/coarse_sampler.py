@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from video_highlight.common.exceptions import ArtifactValidationError
 from video_highlight.common.frame_timeline import timeline_from_metadata
@@ -46,12 +47,15 @@ def sample_video(
             ok, frame = capture.read()
             if not ok:
                 break
+            if (frame is None or frame.size == 0 or frame.ndim != 3
+                    or frame.shape[2] != 3 or frame.dtype != np.uint8):
+                raise ArtifactValidationError(f"OpenCV 返回非法 BGR 帧: frame={decoded_frames}, {video_path}")
             frame_index = decoded_frames
             if frame_index >= timeline.frame_count:
                 raise ArtifactValidationError("解码帧数超过 PTS 时间表")
             timestamp = timeline.frame_time(frame_index)
             last_timestamp = timestamp
-            decoded_frames += 1 # TODO 此处的decoded_frames与frame_index有脱裤子放屁嫌疑
+            decoded_frames += 1
             if not schedule.due(timestamp):
                 continue
             scheduled = schedule.consume(timestamp)
