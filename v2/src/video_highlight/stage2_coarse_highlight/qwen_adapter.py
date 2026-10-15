@@ -43,6 +43,7 @@ class ModelResponse:
     model: str | None
     finish_reason: str | None
     usage: dict[str, Any] | None
+    raw_response: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,14 +53,24 @@ class ModelResponse:
             "model": self.model,
             "finish_reason": self.finish_reason,
             "usage": self.usage,
+            "raw_response": self.raw_response,
         }
+
+
+class ModelResponseError(ExternalToolError):
+    """服务返回了响应但不能作为成功结果使用，携带全部响应供调用方落盘。"""
+
+    def __init__(self, message: str, response: ModelResponse) -> None:
+        super().__init__(message)
+        self.response = response
 
 
 class QwenBackend(Protocol):
     def healthcheck(self) -> None: ...
 
     def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
-                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse: ...
+                media_io_kwargs: dict[str, Any] | None = None,
+                enable_thinking: bool | None = None) -> ModelResponse: ...
 
 
 class OpenAIQwenBackend(QwenBackend):
@@ -88,7 +99,8 @@ class OpenAIQwenBackend(QwenBackend):
             raise ExternalToolError(f"vLLM 未暴露配置模型 {self.model!r}，当前模型: {sorted(identifiers)}")
 
     def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
-                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse:
+                media_io_kwargs: dict[str, Any] | None = None,
+                enable_thinking: bool | None = None) -> ModelResponse:
         parameters: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -107,6 +119,17 @@ class OpenAIQwenBackend(QwenBackend):
             parameters["extra_body"] = video_request_extra_body(self.generation_config.get("extra_body"), media_io_kwargs)
         elif self.generation_config.get("extra_body"):
             parameters["extra_body"] = deepcopy(self.generation_config["extra_body"])
+        if video_item.get("type") == "image_url":
+            # 单帧判断不能携带视频专用采样参数。
+            processor = parameters.get("extra_body", {}).get("mm_processor_kwargs", {})
+            for name in ("fps", "num_frames", "do_sample_frames"):
+                processor.pop(name, None)
+        if enable_thinking is not None:
+            extra = parameters.setdefault("extra_body", {})
+            extra["chat_template_kwargs"] = {**extra.get("chat_template_kwargs", {}),
+                                             "enable_thinking": enable_thinking}
+            if not enable_thinking:
+                extra.pop("thinking_token_budget", None)
         try:
             response = self.client.chat.completions.create(**parameters)
         except Exception as error:
@@ -133,31 +156,32 @@ class OpenAIQwenBackend(QwenBackend):
             else None
         )
         thinking_enabled = bool(
-            self.generation_config.get("extra_body", {})
+            parameters.get("extra_body", {})
             .get("chat_template_kwargs", {})
             .get("enable_thinking", False)
         )
-        if not text.strip():
-            hint = "；当前 enable_thinking=true，建议关闭思考模式" if thinking_enabled else ""
-            raise ExternalToolError(
-                "Qwen API 返回空 content"
-                f"（finish_reason={finish_reason!r}, completion_tokens={completion_tokens}, "
-                f"reasoning_tokens={reasoning_tokens}）{hint}"
-            )
-        if finish_reason == "length":
-            hint = "，思考模式可能占用了输出预算" if thinking_enabled else ""
-            raise ExternalToolError(
-                "Qwen API 输出达到 max_tokens 而被截断"
-                f"（completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}{hint}）"
-            )
-        return ModelResponse(
+        model_response = ModelResponse(
             text=text,
-            reasoning=str(reasoning) if reasoning else None,
+            reasoning=str(reasoning) if reasoning is not None else None,
             response_id=getattr(response, "id", None),
             model=getattr(response, "model", None),
             finish_reason=finish_reason,
             usage=usage,
+            raw_response=response.model_dump(mode="json") if hasattr(response, "model_dump") else None,
         )
+        if not text.strip():
+            hint = "；当前 enable_thinking=true，建议关闭思考模式" if thinking_enabled else ""
+            raise ModelResponseError(
+                "Qwen API 返回空 content"
+                f"（finish_reason={finish_reason!r}, completion_tokens={completion_tokens}, "
+                f"reasoning_tokens={reasoning_tokens}）{hint}", model_response
+            )
+        if finish_reason == "length":
+            raise ModelResponseError(
+                "Qwen API 输出达到 max_tokens 而被截断"
+                f"（completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}）", model_response
+            )
+        return model_response
 
 
 class MockQwenBackend(QwenBackend):
@@ -167,8 +191,13 @@ class MockQwenBackend(QwenBackend):
         return None
 
     def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
-                media_io_kwargs: dict[str, Any] | None = None) -> ModelResponse:
+                media_io_kwargs: dict[str, Any] | None = None,
+                enable_thinking: bool | None = None) -> ModelResponse:
         del system_prompt, user_prompt, video_item, media_io_kwargs
+        schema = response_format["json_schema"]["schema"]
+        if "keep" in schema["properties"]:
+            return ModelResponse('{"keep":null}', None, "mock", "mock", "stop", None)
+        frames = schema["properties"]["candidates"]["items"]["properties"]["start_index"]["enum"]
         result = {
             "has_highlight": True,
             "candidates": [
@@ -176,23 +205,21 @@ class MockQwenBackend(QwenBackend):
                     "summary": "mock candidate",
                     "highlight_score": 0.75,
                     "completeness_score": 0.8,
-                    "start_offset_sec": 1.0,
-                    "end_offset_sec": 2.0,
+                    "start_index": frames[min(2, len(frames) - 1)],
+                    "end_index": frames[min(3, len(frames) - 1)],
                     "category": "other",
                     "subject": "mock subject",
                     "reason": "mock backend",
-                    "evidence_sample_ids": [0],
                 },
                 {
                     "summary": "second mock candidate",
                     "highlight_score": 0.7,
                     "completeness_score": 0.75,
-                    "start_offset_sec": 3.5,
-                    "end_offset_sec": 4.5,
+                    "start_index": frames[min(7, len(frames) - 1)],
+                    "end_index": frames[min(8, len(frames) - 1)],
                     "category": "emotion_peak",
                     "subject": None,
                     "reason": "second mock event",
-                    "evidence_sample_ids": [],
                 },
             ],
         }

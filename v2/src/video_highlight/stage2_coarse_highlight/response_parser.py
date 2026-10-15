@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from video_highlight.common.exceptions import ArtifactValidationError
+from video_highlight.common.frame_timeline import timeline_from_metadata
 from video_highlight.contracts.schema_versions import STAGE2_SCHEMA_VERSION
 
 from .segment_loader import LoadedSegment
@@ -61,22 +62,11 @@ def _score(value: Any, field: str) -> float:
     return min(1.0, max(0.0, number))
 
 
-def _required_offset(value: Any, field: str, duration: float, clamp: bool) -> float:
-    """解析候选的必填相对时间，并按配置处理越界值。"""
-
-    if value is None:
-        raise ResponseParseError(f"{field} 不能为空")
-    try:
-        number = float(value)
-    except (TypeError, ValueError) as error:
-        raise ResponseParseError(f"{field} 不是数值") from error
-    if not math.isfinite(number):
-        raise ResponseParseError(f"{field} 不是有限数")
-    if 0.0 <= number <= duration:
-        return number
-    if clamp:
-        return min(duration, max(0.0, number))
-    raise ResponseParseError(f"{field}={number} 超出片段范围 [0,{duration}]")
+def _required_index(value: Any, field: str, segment: LoadedSegment) -> int:
+    """只接受本次输入的零基序号；源帧号仅由程序查表恢复。"""
+    if type(value) is not int or not 0 <= value < len(segment.samples):
+        raise ResponseParseError(f"{field} 必须是 0..{len(segment.samples) - 1} 的整数序号")
+    return value
 
 
 def _required_text(value: Any, field: str) -> str:
@@ -97,24 +87,10 @@ def _nullable_text(value: Any, field: str) -> str | None:
     return value.strip() or None
 
 
-def _evidence_sample_ids(value: Any, segment: LoadedSegment, field: str) -> list[int]:
-    """校验证据帧数组，并丢弃不属于当前分析窗口的 sample_id。"""
-
-    if not isinstance(value, list):
-        raise ResponseParseError(f"{field} 不是整数数组")
-    if len(value) > 8:
-        raise ResponseParseError(f"{field} 最多包含 8 个元素")
-    if any(not isinstance(item, int) or isinstance(item, bool) for item in value):
-        raise ResponseParseError(f"{field} 只能包含整数")
-    allowed_sample_ids = {int(row["sample_id"]) for row in segment.samples}
-    return sorted(set(value) & allowed_sample_ids)
-
-
 def _parse_candidate(
     payload: Any,
     segment: LoadedSegment,
     candidate_index: int,
-    clamp: bool,
 ) -> dict[str, Any]:
     """把 ``candidates[]`` 中的一项转换为带绝对时间的内部候选。"""
 
@@ -122,22 +98,17 @@ def _parse_candidate(
     if not isinstance(payload, dict):
         raise ResponseParseError(f"{field_prefix} 不是 JSON 对象")
 
-    start_offset = _required_offset(
-        payload.get("start_offset_sec"),
-        f"{field_prefix}.start_offset_sec",
-        segment.duration_sec,
-        clamp,
-    )
-    end_offset = _required_offset(
-        payload.get("end_offset_sec"),
-        f"{field_prefix}.end_offset_sec",
-        segment.duration_sec,
-        clamp,
-    )
-    if end_offset <= start_offset:
-        raise ResponseParseError(
-            f"{field_prefix}.end_offset_sec 必须大于 start_offset_sec"
-        )
+    start_index = _required_index(payload.get("start_index"), f"{field_prefix}.start_index", segment)
+    end_index = _required_index(payload.get("end_index"), f"{field_prefix}.end_index", segment)
+    if end_index < start_index:
+        raise ResponseParseError(f"{field_prefix}.end_index 必须大于等于 start_index")
+    start_frame = int(segment.samples[start_index]["original_frame"])
+    end_frame = int(segment.samples[end_index]["original_frame"])
+    timeline = timeline_from_metadata(segment.metadata)
+    start_sec = timeline.frame_time(start_frame)
+    end_sec = timeline.frame_time(end_frame + 1)
+    start_offset = start_sec - segment.start_sec
+    end_offset = end_sec - segment.start_sec
 
     category = _nullable_text(payload.get("category"), f"{field_prefix}.category")
     allowed_categories = {
@@ -164,15 +135,20 @@ def _parse_candidate(
         ),
         "start_offset_sec": start_offset,
         "end_offset_sec": end_offset,
-        # Stage 3 消费原视频绝对时间，因此在解析阶段完成偏移换算。
-        "start_sec": segment.start_sec + start_offset,
-        "end_sec": segment.start_sec + end_offset,
+        # 模型 end_index 对应最后保留帧；下游秒区间为 [start,end)。
+        "start_index": start_index,
+        "end_index": end_index,
+        "start_frame": start_frame,
+        "last_frame": end_frame,
+        "start_sec": start_sec,
+        "end_sec": end_sec,
         "category": category,
         "subject": _nullable_text(payload.get("subject"), f"{field_prefix}.subject"),
         "reason": _required_text(payload.get("reason"), f"{field_prefix}.reason"),
-        "evidence_sample_ids": _evidence_sample_ids(
-            payload.get("evidence_sample_ids"), segment, f"{field_prefix}.evidence_sample_ids"
-        ),
+        # 内部兼容字段仅由经过校验的起止序号生成，不再要求模型列证据。
+        "evidence_sample_ids": sorted({int(segment.samples[index]["sample_id"])
+                                       for index in (start_index, end_index)}),
+        "evidence_source": "boundary_samples",
     }
 
 
@@ -203,9 +179,8 @@ def parse_response(text: str, segment: LoadedSegment, config: dict[str, Any]) ->
     #         "has_highlight 必须与 candidates 是否非空保持一致,has_highlight:{},candidates:{}".format(has_highlight, candidate_payloads)
     #     )
 
-    clamp = bool(config.get("clamp_out_of_range_times", True))
     candidates = [
-        _parse_candidate(item, segment, index, clamp)
+        _parse_candidate(item, segment, index)
         for index, item in enumerate(candidate_payloads)
     ]
 

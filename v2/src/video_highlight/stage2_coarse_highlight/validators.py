@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 from typing import Any
 
 from video_highlight.common.atomic_io import read_jsonl
@@ -22,6 +23,23 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ArtifactValidationError("runtime.video_workers 必须是正整数")
     if video_workers < 1:
         raise ArtifactValidationError("runtime.video_workers 必须大于等于 1")
+    boundary = config.get("boundary_refinement", {})
+    if not isinstance(boundary, dict) or not isinstance(boundary.get("enabled", True), bool):
+        raise ArtifactValidationError("boundary_refinement 必须是对象，enabled 必须是布尔值")
+    if not isinstance(boundary.get("save_frames", False), bool):
+        raise ArtifactValidationError("boundary_refinement.save_frames 必须是布尔值")
+    if not isinstance(boundary.get("enable_thinking", False), bool):
+        raise ArtifactValidationError("boundary_refinement.enable_thinking 必须是布尔值")
+    for name, default in (("radius_sec", 1.0), ("fps", 8.0)):
+        value = boundary.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+            raise ArtifactValidationError(f"boundary_refinement.{name} 必须为有限正数")
+    for name, default, maximum in (("max_side", 768, 4096), ("jpeg_quality", 90, 100)):
+        value = boundary.get(name, default)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ArtifactValidationError(f"boundary_refinement.{name} 必须是 1..{maximum} 的整数")
+    if 2 * boundary.get("radius_sec", 1.0) * boundary.get("fps", 8.0) + 3 > config["context"].get("max_frames", 64):
+        raise ArtifactValidationError("边界窗口帧数超过 context.max_frames，请降低半径或采样率")
 
 
 def validate_candidates(candidates: list[dict[str, Any]], duration_sec: float) -> None:
