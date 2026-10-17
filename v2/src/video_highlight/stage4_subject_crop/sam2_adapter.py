@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import gc
 import math
@@ -30,6 +30,8 @@ from .prompt_generator import observation_points, observation_primary_points, su
 from .propagation_visualizer import PropagationVisualizer, VisualizationError
 from .subject_selector import select_subject_box
 from .subject_tracker import CenterSubjectTracker, TrackPoint
+from .video_frames import SAM2SceneImages, SharedVideoDecoder
+from .sam2_history import SAM2HistoryLimiter
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +536,29 @@ class SAM2SubjectTracker:
 
             self.grounder = GroundingDINOAdapter(self.grounding_config)
         self.last_grounding_records: list[dict[str, Any]] = []
+        self._video_decoder: SharedVideoDecoder | None = None
+        self.last_decode_stats: dict[str, int] = {}
+
+    @contextmanager
+    def video_session(self, video_path: Path):
+        """Share sequential decoding across all intervals of one video."""
+        current = getattr(self, "_video_decoder", None)
+        if current is not None:
+            if current.video_path != Path(video_path):
+                raise ArtifactValidationError("SAM2 decoder session already owns another video")
+            yield current
+            return
+        history_limiter = SAM2HistoryLimiter(self.config.get("history_max_frames", 240))
+        decoder = SharedVideoDecoder(video_path)
+        self._video_decoder = decoder
+        self._history_limiter = history_limiter
+        try:
+            yield decoder
+        finally:
+            decoder.close()
+            self.last_decode_stats = dict(decoder.stats)
+            self.last_history_stats = dict(self._history_limiter.stats)
+            self._video_decoder = None
 
     def _contexts(self) -> ExitStack:
         stack = ExitStack()
@@ -581,25 +606,6 @@ class SAM2SubjectTracker:
             "before": before,
             "after": after,
         }
-
-    @staticmethod
-    def _write_scene_frames(video_path: Path, start: int, end: int, directory: Path) -> None:
-        capture = cv2.VideoCapture(str(video_path))
-        if not capture.isOpened():
-            raise ArtifactValidationError(f"OpenCV 无法打开视频: {video_path}")
-        for _ in range(start):
-            if not capture.grab():
-                capture.release()
-                raise ArtifactValidationError("SAM2 镜头起点前解码结束")
-        try:
-            for local_index, frame_index in enumerate(range(start, end)):
-                ok, frame = capture.read()
-                if not ok:
-                    raise ArtifactValidationError(f"SAM2 镜头解码在 frame={frame_index} 提前结束")
-                if not cv2.imwrite(str(directory / f"{local_index:06d}.jpg"), frame):
-                    raise ArtifactValidationError(f"SAM2 临时帧写入失败: frame={frame_index}")
-        finally:
-            capture.release()
 
     @staticmethod
     def _logits_to_mask(logits: Any, frame_size: tuple[int, int]) -> np.ndarray:
@@ -1046,9 +1052,12 @@ class SAM2SubjectTracker:
         source_fps: float,
         scene_index: int,
     ) -> list[TrackPoint]:
+        assert self._video_decoder is not None
+        scene_frames = self._video_decoder.read_scene(span_start, span_end)
         with tempfile.TemporaryDirectory(prefix="stage4-sam2-scene-") as directory_name:
             directory = Path(directory_name)
-            self._write_scene_frames(video_path, span_start, span_end, directory)
+            scene_frames.write_bootstrap(directory)
+            self._video_decoder.stats["bootstrap_jpeg_files_written"] += 1
             scene_visualization_dir = None
             if visualization_dir is not None:
                 scene_visualization_dir = visualization_dir / str(interval["interval_id"]) / f"scene_{scene_index:03d}_{span_start}_{span_end}"
@@ -1063,6 +1072,14 @@ class SAM2SubjectTracker:
                 offload_state_to_cpu=bool(self.config.get("offload_state_to_cpu", False)),
                 async_loading_frames=bool(self.config.get("async_loading_frames", False)),
             )
+            # Reuse the public SAM2 initialization (including first-frame warmup),
+            # then serve subsequent frames directly from the compressed scene.
+            state["images"] = SAM2SceneImages(
+                scene_frames, self.torch, self.predictor.image_size, self.device,
+                bool(self.config.get("offload_video_to_cpu", True)),
+                bool(self.config.get("async_loading_frames", False)),
+            )
+            state["num_frames"] = len(scene_frames)
             results: dict[int, TrackPoint] = {}
             previous_object_boxes: dict[int, list[float]] = {}
             object_missing_anchors: dict[int, int] = {}
@@ -1090,7 +1107,7 @@ class SAM2SubjectTracker:
                     results[frame_index] = prediction
                     visualizer.save(
                         frame_index,
-                        directory / f"{frame_index - span_start:06d}.jpg",
+                        lambda index=frame_index - span_start: scene_frames.read_bgr(index),
                         prediction,
                         qwen_point=window.point if frame_index == window.start else None,
                         qwen_points=window.points if frame_index == window.start else None,
@@ -1111,7 +1128,13 @@ class SAM2SubjectTracker:
                             int(self.config.get("recovery_confirm_frames", 3))
                         )
                         local_start = window.start - span_start
-                        frame = cv2.imread(str(directory / f"{local_start:06d}.jpg"))
+                        self._history_limiter.prune(
+                            state, local_start,
+                            retire_object=lambda obj_id: self.predictor.remove_object(
+                                state, obj_id, strict=True, need_output=False,
+                            ),
+                        )
+                        frame = scene_frames.read_bgr(local_start)
                         if frame is None:
                             apply_fallback(window)
                             continue
@@ -1340,7 +1363,7 @@ class SAM2SubjectTracker:
                             results[window.start] = anchor_prediction
                             visualizer.save(
                                 window.start,
-                                directory / f"{local_start:06d}.jpg",
+                                lambda index=local_start: scene_frames.read_bgr(index),
                                 anchor_prediction,
                                 mask=anchor_mask,
                                 qwen_point=window.point,
@@ -1375,11 +1398,10 @@ class SAM2SubjectTracker:
                                 is_anchor=window.is_qwen_anchor,
                                 is_fallback=False,
                             )
-                            for local_frame, object_ids, logits in self.predictor.propagate_in_video(
-                                state,
+                            for local_frame, object_ids, logits in self._history_limiter.propagate(
+                                self.predictor, state,
                                 start_frame_idx=local_start,
                                 max_frame_num_to_track=max(0, window.end - window.start - 1),
-                                reverse=False,
                             ):
                                 absolute_frame = span_start + int(local_frame)
                                 if not window.start <= absolute_frame < window.end:
@@ -1446,7 +1468,7 @@ class SAM2SubjectTracker:
                                 previous_object_boxes.update(object_boxes)
                                 visualizer.save(
                                     absolute_frame,
-                                    directory / f"{int(local_frame):06d}.jpg",
+                                    lambda index=int(local_frame): scene_frames.read_bgr(index),
                                     prediction,
                                     mask=union_mask,
                                     qwen_point=window.point if absolute_frame == window.start else None,
@@ -1522,12 +1544,16 @@ class SAM2SubjectTracker:
     ) -> list[TrackPoint]:
         if not video_path.is_file():
             raise ArtifactValidationError(f"源视频不存在: {video_path}")
+        if getattr(self, "_video_decoder", None) is None:
+            # Direct tracker users get the same cleanup guarantee as the pipeline.
+            with self.video_session(video_path):
+                return self.track(video_path, interval, frame_size, scenes, visualization_dir)
+        if self._video_decoder.video_path != Path(video_path):
+            raise ArtifactValidationError("SAM2 decoder session owns a different video")
         self.last_grounding_records = []
         fallback = CenterSubjectTracker(self.config).track(Path(), interval, frame_size, scenes)
         fallback_by_frame = {point.frame: point for point in fallback}
-        capture = cv2.VideoCapture(str(video_path))
-        source_fps = float(capture.get(cv2.CAP_PROP_FPS)) if capture.isOpened() else 0.0
-        capture.release()
+        source_fps = self._video_decoder.fps
         output: list[TrackPoint] = []
         for scene_index, (span_start, span_end) in enumerate(interval_scene_spans(interval, scenes)):
             output.extend(

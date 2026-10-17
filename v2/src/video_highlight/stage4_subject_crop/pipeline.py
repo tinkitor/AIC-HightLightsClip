@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import shutil
 import traceback
 from copy import deepcopy
@@ -506,7 +507,9 @@ def process_video(
     error_policy = str(config["runtime"].get("interval_error_policy", "center"))
 
     # Timer 覆盖实际区间处理和产物校验，不包含最终目录重命名后的批处理汇总。
-    with Timer() as timer:
+    session_factory = getattr(tracker, "video_session", None)
+    video_session = session_factory(video_path) if callable(session_factory) else nullcontext()
+    with Timer() as timer, video_session:
         for interval_with_observations in intervals_with_observations:
             try:
                 # 正常路径：指定后端（OpenCV/SAM2/center）先产生逐帧主体框，
@@ -607,6 +610,10 @@ def process_video(
 
     # _SUCCESS.json 必须最后写入。它既是下游可消费标记，也是 --resume 的判定依据。
     success = success_record(video_id, elapsed_sec=timer.elapsed_sec, backend=config["tracking"].get("backend", "opencv"), interval_count=len(intervals_with_observations), prediction_frame_count=len(crops), fallback_count=fallback_count, validation=validation)
+    if callable(session_factory):
+        success["decode_stats"] = dict(getattr(tracker, "last_decode_stats", {}))
+        if hasattr(tracker, "last_history_stats"):
+            success["history_stats"] = dict(tracker.last_history_stats)
     success["timebase_version"] = TIMELINE_VERSION
     write_json(work_dir / "_SUCCESS.json", success)
     # 同一文件系统内目录重命名把已验证的工作目录一次性提交为正式视频产物。
@@ -659,6 +666,9 @@ def run_stage4(
     """
 
     # 在创建任何结果之前校验配置结构，尽早暴露配置字段缺失或错误枚举值。
+    config = deepcopy(config)
+    if isinstance(config.get("tracking"), dict) and config["tracking"].get("backend") == "sam2":
+        config["tracking"].setdefault("history_max_frames", 240)
     validate_config(config)
     stage1_root, stage3_5_root, stage4_root = Path(stage1_dir).resolve(), Path(stage3_5_dir).resolve(), Path(output_dir).resolve()
     videos_output = stage4_root / "videos"

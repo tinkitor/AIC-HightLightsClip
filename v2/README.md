@@ -45,6 +45,15 @@ SAM2 权重放在 `model_store/sam2/`；将 Hugging Face
 `IDEA-Research/grounding-dino-tiny` 的完整模型目录放在
 `model_store/grounding-dino-tiny/`。默认配置禁止运行时联网下载。
 
+Stage 4 的 SAM2 后端在单视频处理范围内共享一个顺序解码器，各高光区间及镜头子段
+按原始绝对帧号读取；倒序请求或解码失败后的重试会重新从头解码，不使用近似 seek。
+每个镜头子段只在内存中保留原参数编码的 JPEG，Grounding 和可视化按需解码；SAM2
+通过一个首帧 JPEG 完成官方 `init_state` 初始化，之后按需读取内存帧并缓存最近两个
+预处理张量。因此每段仅写一个初始化 JPEG，不再将整段帧写盘后重新加载。
+JPEG 编码参数、PIL 缩放/归一化、原始帧号、镜头边界和模型配置沿用原路径。
+逐视频 `_SUCCESS.json` 的 `decode_stats` 记录 capture 打开次数、前缀跳帧数、读取帧数、
+JPEG 编码帧数与初始化 JPEG 写入数，便于核对解码工作量。
+
 ## PTS 时间轴与旧产物重跑
 
 Stage 1 用 FFprobe 读取每一帧的 `best_effort_timestamp_time`，将首帧时刻归零，
@@ -386,6 +395,14 @@ SAM2 模型在整批任务中继续复用；不会在镜头结束时额外销毁
 执行 Python GC 和 `torch.cuda.empty_cache()`，把不再使用的 CUDA reserved block 归还给
 驱动。清理前后的 `allocated/reserved/peak` MiB 会写入顶层 `manifest.jsonl` 的
 `cuda_memory_cleanup`，用于区分活跃 Tensor 与历史峰值缓存。
+`tracking.history_max_frames: 240`（默认）将每个镜头的 SAM2 推理历史限制为含当前帧的
+最近 240 帧；30 FPS 下约为 8 秒。每帧清理超龄条件锚点、普通输出、临时输出、点/Mask
+提示及已跟踪帧索引，保持原始帧号、对象 ID 和完整的最终裁剪结果。若某对象的条件锚点
+全部过期，则将窗口内最新的已有预测作为接续种子；完全没有窗口内历史的对象仅在传播
+窗口之间通过官方接口移除。不会把旧锚点改号或每 240 帧重建整个场景，也不改变
+`num_maskmem`。设为 `0` 可恢复不限制历史。`_SUCCESS.json.history_stats` 记录清理项数、
+接续/移除对象次数以及保留帧数/跨度峰值。该设置会改变长镜头可读取的历史，裁剪结果
+不保证与无限历史完全一致；输入压缩帧和已输出结果不属于 SAM2 历史清理范围。
 `crop_candidates.fixed_maximum: true` 时，输出始终采用目标比例下的最大合法裁剪框，
 只让跟踪结果决定框中心。纯 `center` 后端及区间级 `center` 降级不再生成主体框、偏移、
 Mask 或多尺度候选：每帧只保留以 Qwen 推荐构图中心合法化后的唯一最大框；即使

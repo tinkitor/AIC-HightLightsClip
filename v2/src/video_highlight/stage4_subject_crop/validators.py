@@ -185,6 +185,11 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ArtifactValidationError("tracking.primary_switch_confirm_anchors 必须大于 0")
     if int(config["tracking"].get("recovery_confirm_frames", 3)) <= 0:
         raise ArtifactValidationError("tracking.recovery_confirm_frames 必须大于 0")
+    from .sam2_history import validate_history_limit
+    try:
+        validate_history_limit(config["tracking"].get("history_max_frames", 240))
+    except ValueError as error:
+        raise ArtifactValidationError(str(error)) from error
     if not isinstance(config["tracking"].get("empty_cuda_cache_after_video", True), bool):
         raise ArtifactValidationError("tracking.empty_cuda_cache_after_video 必须是布尔值")
     if int(config["crop_candidates"].get("mask_top_k_per_scale", 8)) <= 0:

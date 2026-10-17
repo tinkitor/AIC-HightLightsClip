@@ -92,6 +92,8 @@ tracking:
   grounding_min_coverage: 0.10
   offload_video_to_cpu: true
   offload_state_to_cpu: false
+  # 含当前帧的滑动历史窗口；清理超龄锚点、输出和提示，不每 240 帧重启跟踪。0 禁用。
+  history_max_frames: 240
   async_loading_frames: false
   # 每个视频结束后执行 GC + torch.cuda.empty_cache，使 nvidia-smi 不长期保持历史峰值。
   empty_cuda_cache_after_video: true

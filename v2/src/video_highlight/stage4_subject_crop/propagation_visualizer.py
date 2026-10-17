@@ -9,7 +9,7 @@ from video_highlight.common.frame_timeline import FrameTimeline
 from video_highlight.common.timed_video import encode_timed_images
 import shutil
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -716,7 +716,7 @@ class PropagationVisualizer:
     def save(
         self,
         frame_index: int,
-        source_frame_path: Path,
+        source_frame_path: Path | Callable[[], np.ndarray],
         prediction: TrackPoint,
         *,
         mask: np.ndarray | None = None,
@@ -733,7 +733,7 @@ class PropagationVisualizer:
     ) -> None:
         if not self.should_save(frame_index, is_anchor=is_anchor, is_fallback=is_fallback):
             return
-        frame = _read_image(source_frame_path)
+        frame = source_frame_path() if callable(source_frame_path) else _read_image(source_frame_path)
         if frame is None:
             raise VisualizationError(f"无法读取 SAM2 可视化源帧: {source_frame_path}")
         canvas = self._render(
