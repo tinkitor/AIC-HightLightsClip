@@ -2,23 +2,11 @@
 
 from __future__ import annotations
 
-import json
+from copy import deepcopy
 from typing import Any
 
 from .segment_loader import LoadedSegment
 
-# OUTPUT_SCHEMA = {
-#     "has_highlight": "boolean",
-#     "summary": "string",
-#     "highlight_score": "number, 0..1",
-#     "completeness_score": "number, 0..1",
-#     "start_offset_sec": "number or null",
-#     "end_offset_sec": "number or null",
-#     "category": "string or null",
-#     "subject": "string or null",
-#     "reason": "short string",
-#     "evidence_sample_ids": "integer array using sample_id values from the frame timeline",
-# }
 OUTPUT_SCHEMA_OPENAI = {
     "type": "json_schema",
     "json_schema": {
@@ -56,11 +44,13 @@ OUTPUT_SCHEMA_OPENAI = {
                                 "minimum": 0,
                                 "maximum": 1
                             },
-                            "start_offset_sec": {
-                                "type": ["number"]
+                            "start_index": {
+                                "type": "integer",
+                                "description": "第一张保留输入图的局部序号 index，从0开始"
                             },
-                            "end_offset_sec": {
-                                "type": ["number"]
+                            "end_index": {
+                                "type": "integer",
+                                "description": "最后一张保留输入图的局部序号 index，包含该图"
                             },
                             "category": {
                               "type": ["string", "null"],
@@ -77,25 +67,16 @@ OUTPUT_SCHEMA_OPENAI = {
                                 "maxLength": 100,
                                 "description": "简短的高光判断理由"
                              },
-                            "evidence_sample_ids": {
-                                "type": "array",
-                                "items": {
-                                    "type": "integer"
-                                },
-                                "maxItems": 8,
-                                "description": "最多 8 个关键 sample_id；无高光时为空数组"
-                            }
                         },
                         "required": [
                             "summary",
                             "highlight_score",
                             "completeness_score",
-                            "start_offset_sec",
-                            "end_offset_sec",
+                            "start_index",
+                            "end_index",
                             "category",
                             "subject",
-                            "reason",
-                            "evidence_sample_ids"
+                            "reason"
                         ],
                         "additionalProperties": False
                     },
@@ -111,6 +92,15 @@ OUTPUT_SCHEMA_OPENAI = {
         }
     }
 }
+
+
+def output_schema_for_segment(segment: LoadedSegment) -> dict[str, Any]:
+    schema = deepcopy(OUTPUT_SCHEMA_OPENAI)
+    properties = schema["json_schema"]["schema"]["properties"]["candidates"]["items"]["properties"]
+    frames = list(range(len(segment.samples)))
+    for name in ("start_index", "end_index"):
+        properties[name]["enum"] = frames
+    return schema
 
 
 def build_prompts(
@@ -131,9 +121,6 @@ def build_prompts(
         "audio_events": context["audio_events"],
         "audio_timeline": context["audio_timeline"],
         "asr_timeline": context["asr_timeline"],
-        # 保留旧版/自定义提示模板使用的占位符。当前正式模板依靠
-        # response_format 的 JSON Schema 约束，因此可以不显式引用它。
-        # "output_schema": json.dumps(OUTPUT_SCHEMA, ensure_ascii=False, indent=2),
     }
     user_prompt = str(prompt_config["user_template"]).format_map(values).strip()
     return system_prompt, user_prompt

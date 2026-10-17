@@ -14,7 +14,8 @@ user_template: |-
   - 片段时长: {segment_duration_sec} 秒
   - 视觉采样率: 约 {visual_fps} FPS
   视觉输入由抽样图组成，帧间距可能不均匀；下方给出各抽样图在原窗口中的真实时刻。
-  请以视频时间戳和下方 offset 为准，不要根据不同抽样图的序号推算时间。
+  输入图按顺序编号 index=0,1,2,...，每次请求都从0重新开始。
+  边界只返回这个序号，不返回秒数，不做时间或源视频帧号换算。证据由程序生成，不输出证据数组。
 
   抽样帧时间线：
   {frame_timeline}
@@ -29,6 +30,8 @@ user_template: |-
   {asr_timeline}
 
   请综合视觉内容、事件完整性和音频变化进行召回判断，选出可能的多个高光片段，粗略的高光片段中应该尽量减少明显的无价值镜头。
-  每个高光的start_offset_sec 与 end_offset_sec 必须相对于本片段开头，范围在 [0, {segment_duration_sec}] 内。
+  start_index 是第一张保留图的序号，end_index 是最后一张保留图的序号（包含该图）。
+  必须满足 start_index <= end_index，且序号都在上述输入列表中。
+  例如保留第1到第14张输入图，应返回 start_index=0、end_index=13。程序负责映射真实 PTS。
   如果没有明显高光，则将给定视频片段中的最需要保留的画面作为高光返回。
   summary 和 reason 必须简短。只返回一个紧凑 JSON 对象，不要输出多余空白或换行。

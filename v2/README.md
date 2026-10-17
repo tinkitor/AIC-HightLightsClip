@@ -202,6 +202,11 @@ URL 模板支持 `video_id`、`segment_id`、`start_sec`、`end_sec`、`start_ms
 采样参数，以载荷携带的时间元数据为准；保留其他配置。
 旧 MP4 的重复采样可能出现“实际数组 31 帧、元数据原帧数 32”的索引越界。
 `last_request_descriptor.json` 在发起 HTTP 前保存实际参数，报错后也可检查。
+截断或空正文响应会在抛错前强制保存到 `raw_responses.jsonl`，并在
+`failed_responses/segment_<编号>_attempt_<次数>.json` 保存对应请求和全部返回数据，
+包含 `text`、`reasoning`、`finish_reason`、`usage` 和 SDK 返回的完整 `raw_response`。
+这保存的是服务已经返回的所有内容，不能恢复达到输出上限后尚未生成的部分。
+细边界单帧截断响应保存在该帧的 `samples[].response` 中。正常响应也在解析前按日志配置落盘，解析失败不会丢失已收到的正文。
 
 Stage 2 成功标记及临时目录记录 `transport_version`，`--resume` 会拒绝复用旧传输结果。
 已经按 PTS 修正重跑的 Stage 1 可继续使用；手动以 `--overwrite` 重跑 Stage 2 及后续阶段。
@@ -214,14 +219,50 @@ raw_responses.jsonl
 analyses_segment_results.jsonl
 candidates.jsonl
 subject_hints.jsonl
+boundary_refinements.jsonl  # 启用细化且有通过评分的候选时生成
 _SUCCESS.json
 ```
 
 Stage 2 只输出主体文本 `subject`，不输出 `subject_point`。低帧率粗采样上的
 点定位误差较大，空间点提示将由后续 Stage 3.5 在帧级高光区间确定后单独生成。
 
-响应中的相对时间由确定性代码映射为原视频绝对时间，重叠窗口候选会扩展、
-合并并生成稳定的 `candidate_id`。Base64 本体不会写入请求日志。
+模型仅返回本次输入图的局部序号 `start_index/end_index`（每次从 0 开始，
+终点包含该图），不再要求模型输出证据数组。提示词不再列出源帧号
+或全局 sample_id。程序按实际发送顺序查表恢复源帧号和 sample_id，再使用
+Stage 1 的真实 PTS，以 `PTS[源起点帧]` 和 `PTS[源终点帧 + 1]` 生成半开秒区间。
+请求日志中的 `input_index_map` 保留完整映射；下游的时间、主体与证据字段不变。
+内部 `evidence_sample_ids` 由程序取起止序号对应的 sample_id 并去重，最多两个；
+`evidence_source=boundary_samples` 标明它们来自区间边界，而非模型额外选择的证据。
+
+默认对每个通过原评分的候选，在起止边界各自的 `[-1,+1]` 秒范围按 8 FPS
+采样，每次只发送一张采样图，逐张串行调用模型。模型只根据已有 `subject/reason`
+返回 `{"keep":true/false/null}`，不返回序号或时间。程序汇总为 `keep_indices`，
+程序先去噪：存在至少两张的连续保留段时删除孤立保留点，再基于同一份结果填补
+左右均保留的单帧空洞；最后选择最长连续段，同长度按该端边界的 PTS 距离粗边界
+最近优先，再以最早序号打破平局。起点取选中段第一张、终点取最后一张，再通过源帧与 PTS 确定细边界。
+无保留帧、任一帧不确定或响应无效、或边界交叉时
+保留粗边界；不追加语义审查或重复追问。`boundary_refinement.enabled=false`
+可仅验证粗选帧编号。精确 PTS 映射不代表 8 FPS 观察具备逐源帧识别精度。
+起点采样依据该帧起始 PTS，终点采样依据该帧的下一帧 PTS（排除式结束时间），
+两者都在粗边界的 ±1 秒内；上限附近使用最后一个合法的源帧边界，不额外放宽半径或裁成非 PTS 秒数。
+
+之后仍使用原有扩展、最短时长过滤和重叠合并规则生成稳定的 `candidate_id`；
+评分、主体和下游输出契约不变。新增采样图默认仅在内存中使用，边界日志保存源视频、
+帧号、PTS 和选择结果，不保存 Base64。调试时设置 `boundary_refinement.save_frames: true`，
+会把实际送入模型的全部细边界采样 JPEG 保存到单视频目录的
+`boundary_frames/<原始候选ID>/start/` 和 `end/`，文件名包含局部序号和源帧号。
+`boundary_refinements.jsonl` 的每个 `samples` 项保存相对 `image_path`、PTS 和
+`kept`：`true` 为模型保留，`false` 为模型舍弃，`null` 为不确定或响应无效；
+边界最终是否采用仍以对应的 `status` 为准。图片在调用前写入，模型报错也可查看。
+每张图的原始响应与错误记录在对应 `samples` 项中；不会把其他采样图或上次对话传入单帧请求。
+`kept/raw_kept` 保留原始判断，`filtered_kept` 是去噪后的判断，`selected` 标记是否
+属于最终选中段。每端还记录 `raw_keep_indices`、`filtered_keep_indices`、最终
+`keep_indices`，以及 `denoise` 中删除的孤立点、填补的空洞和选中段；有 null 或请求失败时不去噪，沿用回退规则。
+默认 `save_frames: false` 不生成图片目录；改变该配置时应使用新输出目录。
+细边界默认 `boundary_refinement.enable_thinking: false`，仅覆盖细化请求并去掉
+该请求的思考预算；粗选仍遵循 `generation.extra_body.chat_template_kwargs`。
+`--resume` 会核对边界版本与配置，
+拒绝混用旧的秒数预测结果或不同配置的结果。
 
 ## Stage 3：高光候选帧级边界定位
 

@@ -26,9 +26,9 @@ def build_multimodal_context(segment: LoadedSegment, config: dict[str, Any]) -> 
     for ordinal, sample in enumerate(segment.samples):
         timestamp = float(sample["timestamp_sec"])
         frame_lines.append(
-            f"F{ordinal:03d}: sample_id={int(sample['sample_id'])}, "
+            f"index={ordinal}: "
             f"absolute={timestamp:.3f}s, offset={timestamp - segment.start_sec:.3f}s, "
-            f"original_frame={int(sample['original_frame'])}, scene_id={int(sample['scene_id'])}"
+            f"scene_id={int(sample['scene_id'])}"
         )
 
     min_event_score = float(config.get("audio_event_min_score", 0.25))

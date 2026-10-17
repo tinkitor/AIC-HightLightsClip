@@ -156,6 +156,20 @@ class LoadedSegment:
     # 所属视频的完整元数据字典；通常由同一视频的多个片段共享。
     metadata: dict[str, Any]
 
+    # 细边界图像仅驻留内存；原 Stage 1 JPEG 路径流程保持不变。
+    frame_jpegs: tuple[bytes, ...] = ()
+
+    @property
+    def frame_count(self) -> int:
+        return len(self.frame_jpegs) if self.frame_jpegs else len(self.frame_paths)
+
+    def iter_frame_bytes(self):
+        if self.frame_jpegs:
+            yield from self.frame_jpegs
+        else:
+            for path in self.frame_paths:
+                yield path.read_bytes()
+
     @property
     def duration_sec(self) -> float:
         """返回片段持续时间（秒），即 ``end_sec - start_sec``。"""

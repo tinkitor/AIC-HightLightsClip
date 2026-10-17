@@ -47,8 +47,7 @@ def _jpeg_sequence(segment: LoadedSegment, config: dict[str, Any]) -> PreparedVi
     dimensions = None
     max_bytes = int(float(config.get("max_payload_mib", 64.0)) * 1024 * 1024)
     wire_size = len("data:video/jpeg;base64,")
-    for path in segment.frame_paths:
-        data = path.read_bytes()
+    for ordinal, data in enumerate(segment.iter_frame_bytes()):
         wire_size += 4 * ((len(data) + 2) // 3) + (1 if parts else 0)
         if wire_size > max_bytes:
             raise ArtifactValidationError(f"JPEG 序列请求超过 max_payload_mib={config.get('max_payload_mib', 64.0)}")
@@ -59,7 +58,7 @@ def _jpeg_sequence(segment: LoadedSegment, config: dict[str, Any]) -> PreparedVi
                 size = image.size
                 image.verify()
         except Exception as error:
-            raise ArtifactValidationError(f"无效 JPEG 采样帧 {path}: {error}") from error
+            raise ArtifactValidationError(f"无效 JPEG 采样帧 F{ordinal}: {error}") from error
         if dimensions is not None and size != dimensions:
             raise ArtifactValidationError("JPEG 序列的图片尺寸不一致，无法在 vLLM 中堆叠")
         dimensions = size
@@ -116,7 +115,7 @@ def frame_durations(segment: LoadedSegment) -> list[float]:
     The first selected image also fills the short gap before the first sample.
     The last image stays visible until the window's true end.
     """
-    if not segment.samples or len(segment.samples) != len(segment.frame_paths):
+    if not segment.samples or len(segment.samples) != segment.frame_count:
         raise ArtifactValidationError("视频帧与采样时间表不匹配")
     duration = segment.end_sec - segment.start_sec
     times = [float(row["timestamp_sec"]) - segment.start_sec for row in segment.samples]

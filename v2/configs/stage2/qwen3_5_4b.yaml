@@ -56,7 +56,18 @@ context:
 
 parsing:
   retries: 1
-  clamp_out_of_range_times: true
+
+# 每个通过原有评分的候选，两端采样图逐张判断；不会改写主体或评分。
+boundary_refinement:
+  enabled: true
+  # 仅控制细边界请求；粗选仍使用 generation.extra_body 中的设置。
+  enable_thinking: false
+  # 调试开关：保存实际送入细边界模型的全部采样图；选择结果见边界 JSON。
+  save_frames: false
+  radius_sec: 1.0
+  fps: 8.0
+  max_side: 768
+  jpeg_quality: 90
 
 scoring:
   weights:

@@ -9,7 +9,7 @@
 2. 将视觉时间、音频事件、声学强度和 ASR 组织成紧凑文本上下文；
 3. 默认构建携带 PTS 的 ``jpeg_sequence`` 视频载荷，也支持 URL 和 MP4；
 4. 调用 Qwen3.5-4B，并将原始响应保存为可追踪记录；
-5. 把模型返回的相对片段时间转换成原视频绝对时间；
+5. 把模型返回的局部序号映射到源帧，再按 PTS 转换为原视频绝对时间；
 6. 融合语义、事件、音频、质量和稳定性分数；
 7. 合并来自重叠窗口的候选，并生成 Stage 3 可消费的时间与语义结果。
 
@@ -39,9 +39,10 @@ from video_highlight.common.runtime import Timer
 from video_highlight.contracts.schema_versions import STAGE2_SCHEMA_VERSION
 
 from .candidate_merger import merge_candidates
+from .boundary_refiner import BOUNDARY_VERSION, refine_candidates
 from .multimodal_context import build_multimodal_context
-from .prompt_builder import build_prompts,OUTPUT_SCHEMA_OPENAI
-from .qwen_adapter import QwenBackend, build_backend, video_request_extra_body
+from .prompt_builder import build_prompts, output_schema_for_segment
+from .qwen_adapter import ModelResponseError, QwenBackend, build_backend, video_request_extra_body
 from .response_parser import ResponseParseError, parse_response
 from .score_fusion import build_candidate
 from .segment_loader import LoadedSegment, list_stage1_video_ids, load_segment, load_stage1_video
@@ -131,7 +132,12 @@ def _request_segment(
         "segment_end_sec": segment.end_sec,
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
+        "generation": config.get("generation", {}),
+        "response_format": output_schema_for_segment(segment),
         "video": data_payload.descriptor,
+        "input_index_map": [{"index": i, "source_frame": int(row["original_frame"]),
+                             "sample_id": int(row["sample_id"]), "pts_sec": float(row["timestamp_sec"])}
+                            for i, row in enumerate(segment.samples)],
         "mm_processor_kwargs": extra_body["mm_processor_kwargs"],
         "media_io_kwargs": extra_body.get("media_io_kwargs", {}),
         "context_counts": {
@@ -153,9 +159,20 @@ def _request_segment(
         if attempt_retry_times:
             prompt += "\n\n上一次响应无法解析。请重新检查字段类型，并且只返回一个合法 JSON 对象。"
         # backend 只封装 OpenAI 请求，不涉及本地模型权重或 vLLM 生命周期。
-        response = backend.analyze(system_prompt, prompt, data_payload.content_item,
-                                   response_format=OUTPUT_SCHEMA_OPENAI,
-                                   media_io_kwargs=data_payload.media_io_kwargs)
+        try:
+            response = backend.analyze(system_prompt, prompt, data_payload.content_item,
+                                       response_format=output_schema_for_segment(segment),
+                                       media_io_kwargs=data_payload.media_io_kwargs)
+        except ModelResponseError as error:
+            # 响应已返回，先保存全部数据再抛错。失败记录不受正常响应日志开关影响。
+            failure = {"schema_version": STAGE2_SCHEMA_VERSION, "video_id": segment.video_id,
+                       "segment_id": segment.segment_id, "attempt_retry_times": attempt_retry_times,
+                       "error_type": type(error).__name__, "error": str(error), **error.response.to_dict()}
+            path = work_dir / "raw_responses.jsonl"
+            write_jsonl(path, [*_load_existing(path), failure])
+            write_json(work_dir / "failed_responses" / f"segment_{segment.segment_id:06d}_attempt_{attempt_retry_times:02d}.json",
+                       {**failure, "request": {**requests_descriptor, "user_prompt": prompt}})
+            raise
         # 保存模型原文、finish_reason 和 token usage，便于定位解析失败或截断问题。
         raw_record = {
             "schema_version": STAGE2_SCHEMA_VERSION,
@@ -165,8 +182,12 @@ def _request_segment(
             **response.to_dict(),
         }
         raw_records.append(raw_record)
+        if bool(config.get("runtime", {}).get("persist_raw_responses", True)):
+            # 格式修复失败前也保留原文，不必等整个窗口解析成功。
+            path = work_dir / "raw_responses.jsonl"
+            write_jsonl(path, [*_load_existing(path), raw_record])
         try:
-            # 解析器负责清理思考标签/代码围栏、检查类型并完成相对时间映射。
+            # 解析器将输入局部序号查表为源帧，再通过真实 PTS 映射边界。
             analysis = parse_response(response.text, segment, config.get("parsing", {}))
             return requests_descriptor, analysis, raw_records
         except ResponseParseError:
@@ -209,12 +230,16 @@ def process_video(
     """
     final_dir = videos_output_dir / video_id
     expected_transport = transport_version(config.get("video_input", {}))
+    boundary_signature = mapping_sha256({"version": BOUNDARY_VERSION,
+                                        "config": _redacted_config(config), "prompts": prompt_config})
     # 视频级恢复优先判断成功标记；命中后不会重新访问 vLLM。
     if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
         require_pts_success(final_dir)
         success = json.loads((final_dir / "_SUCCESS.json").read_text(encoding="utf-8"))
         if success.get("transport_version") != expected_transport:
             raise ArtifactValidationError(f"Stage 2 旧结果的视频传输版本不匹配，请使用 --overwrite: {final_dir}")
+        if success.get("boundary_signature") != boundary_signature:
+            raise ArtifactValidationError(f"Stage 2 帧编号/边界细化配置不匹配，请使用新输出目录: {final_dir}")
         return {"video_id": video_id, "status": "skipped", "reason": "already_successful"}
     work_dir = videos_output_dir / f".{video_id}.inprogress"
     if overwrite:
@@ -233,9 +258,12 @@ def process_video(
             raise ArtifactValidationError(f"旧 Stage 2 临时结果未使用 PTS，请使用 --overwrite: {work_dir}")
         if json.loads(marker.read_text(encoding="utf-8")).get("transport_version") != expected_transport:
             raise ArtifactValidationError(f"Stage 2 临时结果的视频传输版本不匹配，请使用 --overwrite: {work_dir}")
+        if json.loads(marker.read_text(encoding="utf-8")).get("boundary_signature") != boundary_signature:
+            raise ArtifactValidationError(f"Stage 2 临时结果的边界配置不匹配，请使用新输出目录: {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
     write_json(work_dir / "timebase.json", {"timebase_version": TIMELINE_VERSION,
-                                          "transport_version": expected_transport})
+                                          "transport_version": expected_transport,
+                                          "boundary_signature": boundary_signature})
 
     # 恢复运行只加载临时目录；完整视频已经在上面的 _SUCCESS 分支直接跳过。
     requests = _load_existing(work_dir / "requests.jsonl") if resume else []
@@ -294,6 +322,8 @@ def process_video(
                 )
                 if candidate is not None:
                     raw_candidates.append(candidate)
+        # 每个通过原有评分的候选，两端各一次局部保留/舍弃判断；其他语义字段不改。
+        raw_candidates = refine_candidates(raw_candidates, video.metadata, backend, config, work_dir)
         # 重叠分析窗口可能描述同一事件，统一扩展并合并为不重叠候选区间。
         candidates = merge_candidates(
             video_id,
@@ -324,6 +354,7 @@ def process_video(
     # 成功标记写入临时目录后，才执行目录级提交。
     success["timebase_version"] = TIMELINE_VERSION
     success["transport_version"] = expected_transport
+    success["boundary_signature"] = boundary_signature
     write_json(work_dir / "_SUCCESS.json", success)
     if bool(config.get("video_input", {}).get("keep_encoded_video", False)) is False:
         # Base64 模式默认不保留中间 MP4；请求描述和模型结果仍完整保留。
