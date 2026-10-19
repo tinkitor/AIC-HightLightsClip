@@ -39,6 +39,10 @@ from video_highlight.common.runtime import Timer
 from video_highlight.contracts.schema_versions import STAGE2_SCHEMA_VERSION
 
 from .candidate_merger import merge_candidates
+from .event_catalog import (EVENT_CATALOG_VERSION, build_catalog_prompts, build_global_prompts,
+                            catalog_to_analysis, catalogs_to_analyses, event_catalog_schema_for_segment,
+                            global_selection_schema, parse_event_catalog, parse_global_selection)
+from .event_time_coordinates import coordinate_prompts, coordinate_schema, parse_coordinate_catalog
 from .boundary_refiner import BOUNDARY_VERSION, refine_candidates
 from .multimodal_context import build_multimodal_context
 from .prompt_builder import build_prompts, output_schema_for_segment
@@ -117,7 +121,14 @@ def _request_segment(
     context = build_multimodal_context(segment, config.get("context", {}))
     # 限帧后仅报告实际平均采样密度；每张图的时刻以 PTS 时间线为准。
     visual_fps = len(segment.samples) / segment.duration_sec
-    system_prompt, user_prompt = build_prompts(segment, context, prompt_config, visual_fps)
+    catalog_enabled = config.get("event_selection", {}).get("mode", "disabled") != "disabled"
+    coordinate_system = config.get("event_selection", {}).get("coordinate_system", "sample_index")
+    if catalog_enabled:
+        system_prompt, user_prompt = coordinate_prompts(segment, context, prompt_config, visual_fps, coordinate_system)
+    else:
+        system_prompt, user_prompt = build_prompts(segment, context, prompt_config, visual_fps)
+    response_schema = (coordinate_schema(segment, coordinate_system) if catalog_enabled
+                       else output_schema_for_segment(segment))
     # 默认直接传 JPEG 和 PTS；兼容模式可构造外部 URL 或临时 MP4。
     data_payload = prepare_video_payload(segment, config.get("video_input", {}), work_dir / "encoded_segments")
     extra_body = video_request_extra_body(
@@ -133,7 +144,7 @@ def _request_segment(
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "generation": config.get("generation", {}),
-        "response_format": output_schema_for_segment(segment),
+        "response_format": response_schema,
         "video": data_payload.descriptor,
         "input_index_map": [{"index": i, "source_frame": int(row["original_frame"]),
                              "sample_id": int(row["sample_id"]), "pts_sec": float(row["timestamp_sec"])}
@@ -161,7 +172,7 @@ def _request_segment(
         # backend 只封装 OpenAI 请求，不涉及本地模型权重或 vLLM 生命周期。
         try:
             response = backend.analyze(system_prompt, prompt, data_payload.content_item,
-                                       response_format=output_schema_for_segment(segment),
+                                       response_format=response_schema,
                                        media_io_kwargs=data_payload.media_io_kwargs)
         except ModelResponseError as error:
             # 响应已返回，先保存全部数据再抛错。失败记录不受正常响应日志开关影响。
@@ -188,13 +199,58 @@ def _request_segment(
             write_jsonl(path, [*_load_existing(path), raw_record])
         try:
             # 解析器将输入局部序号查表为源帧，再通过真实 PTS 映射边界。
-            analysis = parse_response(response.text, segment, config.get("parsing", {}))
+            if catalog_enabled:
+                catalog = parse_coordinate_catalog(response.text, segment, config.get("parsing", {}), coordinate_system)
+                analysis = {**catalog_to_analysis(catalog), "event_catalog": catalog}
+            else:
+                analysis = parse_response(response.text, segment, config.get("parsing", {}))
             return requests_descriptor, analysis, raw_records
         except ResponseParseError:
             # 仅响应格式问题允许重试；网络错误交给 OpenAI SDK 的 max_retries。
             if attempt_retry_times >= parse_retries:
                 raise
     raise ResponseParseError("模型响应解析重试耗尽")
+
+
+def _select_global_events(catalogs, work_dir, backend, config, prompt_config):
+    """Select existing event IDs from text, preserving all visual evidence."""
+    system_prompt, user_prompt = build_global_prompts(catalogs, prompt_config)
+    schema = global_selection_schema(catalogs)
+    descriptor = {"schema_version": EVENT_CATALOG_VERSION, "system_prompt": system_prompt,
+                  "user_prompt": user_prompt, "response_format": schema,
+                  "generation": config["generation"], "media_count": 0}
+    signature = mapping_sha256({**descriptor, "catalogs": catalogs,
+                               "model": config["api"]["model"]})
+    request_path = work_dir / "global_selection_request.json"
+    result_path = work_dir / "global_selection.json"
+    write_json(request_path, descriptor)
+    if result_path.is_file():
+        previous = json.loads(result_path.read_text(encoding="utf-8"))
+        if previous.get("signature") != signature:
+            raise ArtifactValidationError("全局事件复选缓存与当前事件表/提示词不一致")
+        return parse_global_selection(json.dumps({"selected_event_ids": previous["selected_event_ids"]}), catalogs)
+    raw_records = []
+    for attempt in range(int(config.get("parsing", {}).get("retries", 1)) + 1):
+        prompt = user_prompt
+        if attempt:
+            prompt += "\n上一次响应无法解析。只返回合法 JSON，且只能选择给定的事件 ID。"
+        try:
+            response = backend.analyze_text(system_prompt, prompt, response_format=schema)
+        except ModelResponseError as error:
+            raw_records.append({"attempt_retry_times": attempt, "error": str(error), **error.response.to_dict()})
+            write_jsonl(work_dir / "global_selection_raw_responses.jsonl", raw_records)
+            raise
+        raw_records.append({"attempt_retry_times": attempt, **response.to_dict()})
+        write_jsonl(work_dir / "global_selection_raw_responses.jsonl", raw_records)
+        try:
+            selected = parse_global_selection(response.text, catalogs)
+        except ResponseParseError:
+            if attempt >= int(config.get("parsing", {}).get("retries", 1)):
+                raise
+        else:
+            write_json(result_path, {"signature": signature, "selected_event_ids": selected})
+            return selected
+    raise ResponseParseError("全局事件选择解析重试耗尽")
 
 
 def process_video(
@@ -229,9 +285,15 @@ def process_video(
     - 正式目录存在但没有成功标记：不自动信任，需显式覆盖。
     """
     final_dir = videos_output_dir / video_id
+    selection_mode = config.get("event_selection", {}).get("mode", "disabled")
+    if selection_mode not in ("disabled", "local", "global_text"):
+        raise ArtifactValidationError(f"未知事件选择模式: {selection_mode}")
     expected_transport = transport_version(config.get("video_input", {}))
-    boundary_signature = mapping_sha256({"version": BOUNDARY_VERSION,
-                                        "config": _redacted_config(config), "prompts": prompt_config})
+    signature_values = {"version": BOUNDARY_VERSION,
+                        "config": _redacted_config(config), "prompts": prompt_config}
+    if selection_mode != "disabled":
+        signature_values["event_catalog_version"] = EVENT_CATALOG_VERSION
+    boundary_signature = mapping_sha256(signature_values)
     # 视频级恢复优先判断成功标记；命中后不会重新访问 vLLM。
     if resume and not overwrite and (final_dir / "_SUCCESS.json").is_file():
         require_pts_success(final_dir)
@@ -307,6 +369,26 @@ def process_video(
                 segment_by_id[segment_id] = load_segment(
                     video, segment_row, int(config.get("context", {}).get("max_frames", 64))
                 )
+        if selection_mode != "disabled":
+            catalogs = [analysis.get("event_catalog") for analysis in analyses]
+            if any(not isinstance(catalog, dict) for catalog in catalogs):
+                raise ArtifactValidationError("事件选择模式缺少完整的视觉事件表，不能使用旧候选恢复")
+            write_jsonl(work_dir / "event_catalogs.jsonl", catalogs)
+            if selection_mode == "global_text":
+                selected_ids = _select_global_events(catalogs, work_dir, backend, config, prompt_config)
+            else:
+                selected_ids = [event_id for catalog in catalogs
+                                for event_id in catalog["local_global_recommendations"]]
+            selected_analyses = catalogs_to_analyses(catalogs, selected_ids)
+            analyses = [{**analysis, "event_catalog": catalog}
+                        for analysis, catalog in zip(selected_analyses, catalogs)]
+            write_json(work_dir / "event_selection.json", {
+                "schema_version": EVENT_CATALOG_VERSION, "mode": selection_mode,
+                "selected_event_ids": selected_ids,
+                "local_recommendations": [event_id for catalog in catalogs
+                                          for event_id in catalog["local_global_recommendations"]],
+                "event_count": sum(len(catalog["events"]) for catalog in catalogs)})
+            write_jsonl(work_dir / "analyses_segment_results.jsonl", analyses)
         # 一个模型判定现在可以包含多个高光；逐项展开后再做分数融合。
         raw_candidates = []
         for analysis in analyses:

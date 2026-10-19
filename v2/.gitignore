@@ -9,6 +9,10 @@ __pycache__/
 .env
 
 tests/*
+!tests/stage2/
+tests/stage2/*
+!tests/stage2/test_event_catalog.py
+!tests/stage2/test_event_time_coordinates.py
 runs/*
 !runs/.gitkeep
 logs/*

@@ -23,6 +23,15 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ArtifactValidationError("runtime.video_workers 必须是正整数")
     if video_workers < 1:
         raise ArtifactValidationError("runtime.video_workers 必须大于等于 1")
+    selection = config.get("event_selection", {})
+    if not isinstance(selection, dict) or selection.get("mode", "disabled") not in ("disabled", "local", "global_text"):
+        raise ArtifactValidationError("event_selection.mode 必须为 disabled、local 或 global_text")
+    coordinates = selection.get("coordinate_system", "sample_index")
+    if coordinates not in ("sample_index", "offset_seconds"):
+        raise ArtifactValidationError("event_selection.coordinate_system 必须为 sample_index 或 offset_seconds")
+    if coordinates == "offset_seconds" and (selection.get("mode", "disabled") == "disabled"
+            or config["video_input"].get("mode", "jpeg_sequence") != "jpeg_sequence"):
+        raise ArtifactValidationError("offset_seconds 仅支持启用事件表且使用携带窗口内 PTS 的 jpeg_sequence")
     boundary = config.get("boundary_refinement", {})
     if not isinstance(boundary, dict) or not isinstance(boundary.get("enabled", True), bool):
         raise ArtifactValidationError("boundary_refinement 必须是对象，enabled 必须是布尔值")
