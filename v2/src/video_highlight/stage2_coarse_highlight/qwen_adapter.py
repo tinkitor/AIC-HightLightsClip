@@ -68,7 +68,10 @@ class ModelResponseError(ExternalToolError):
 class QwenBackend(Protocol):
     def healthcheck(self) -> None: ...
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+    def analyze_text(self, system_prompt: str, user_prompt: str,
+                     response_format: dict[str, Any] | None = None) -> ModelResponse: ...
+
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any] | None,response_format: dict[str, Any]|None,
                 media_io_kwargs: dict[str, Any] | None = None,
                 enable_thinking: bool | None = None) -> ModelResponse: ...
 
@@ -98,14 +101,20 @@ class OpenAIQwenBackend(QwenBackend):
         if self.model not in identifiers:
             raise ExternalToolError(f"vLLM 未暴露配置模型 {self.model!r}，当前模型: {sorted(identifiers)}")
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+    def analyze_text(self, system_prompt: str, user_prompt: str,
+                     response_format: dict[str, Any] | None = None) -> ModelResponse:
+        """Use the same generation budget for text selection, without media."""
+        return self.analyze(system_prompt, user_prompt, None, response_format=response_format)
+
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any] | None,response_format: dict[str, Any]|None,
                 media_io_kwargs: dict[str, Any] | None = None,
                 enable_thinking: bool | None = None) -> ModelResponse:
         parameters: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": [video_item, {"type": "text", "text": user_prompt}]},
+                {"role": "user", "content": ([video_item, {"type": "text", "text": user_prompt}]
+                                             if video_item is not None else user_prompt)},
             ],
             "temperature": float(self.generation_config.get("temperature", 0.0)),
             "top_p": float(self.generation_config.get("top_p", 0.9)),
@@ -115,11 +124,17 @@ class OpenAIQwenBackend(QwenBackend):
             parameters["response_format"] = response_format
         elif self.generation_config.get("response_format"):
             parameters["response_format"] = self.generation_config["response_format"]
-        if video_item.get("type") == "video_url":
+        if video_item is not None and video_item.get("type") == "video_url":
             parameters["extra_body"] = video_request_extra_body(self.generation_config.get("extra_body"), media_io_kwargs)
         elif self.generation_config.get("extra_body"):
             parameters["extra_body"] = deepcopy(self.generation_config["extra_body"])
-        if video_item.get("type") == "image_url":
+        if video_item is None:
+            # Text-only requests retain thinking/sampling settings, but no
+            # multimodal processor or decoder options are applicable.
+            extra = parameters.get("extra_body", {})
+            extra.pop("mm_processor_kwargs", None)
+            extra.pop("media_io_kwargs", None)
+        if video_item is not None and video_item.get("type") == "image_url":
             # 单帧判断不能携带视频专用采样参数。
             processor = parameters.get("extra_body", {}).get("mm_processor_kwargs", {})
             for name in ("fps", "num_frames", "do_sample_frames"):
@@ -190,13 +205,39 @@ class MockQwenBackend(QwenBackend):
     def healthcheck(self) -> None:
         return None
 
-    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any],response_format: dict[str, Any]|None,
+    def analyze_text(self, system_prompt: str, user_prompt: str,
+                     response_format: dict[str, Any] | None = None) -> ModelResponse:
+        return self.analyze(system_prompt, user_prompt, None, response_format)
+
+    def analyze(self, system_prompt: str, user_prompt: str, video_item: dict[str, Any] | None,response_format: dict[str, Any]|None,
                 media_io_kwargs: dict[str, Any] | None = None,
                 enable_thinking: bool | None = None) -> ModelResponse:
         del system_prompt, user_prompt, video_item, media_io_kwargs
         schema = response_format["json_schema"]["schema"]
         if "keep" in schema["properties"]:
             return ModelResponse('{"keep":null}', None, "mock", "mock", "stop", None)
+        if "selected_event_ids" in schema["properties"]:
+            choices = schema["properties"]["selected_event_ids"]["items"].get("enum", [])
+            return ModelResponse(json.dumps({"selected_event_ids": choices[:1]}),
+                                 None, "mock", "mock", "stop", None)
+        if "events" in schema["properties"]:
+            properties = schema["properties"]["events"]["items"]["properties"]
+            if "start_index" in properties:
+                frames = properties["start_index"]["enum"]
+                coordinates = {"start_index": frames[min(2, len(frames) - 1)],
+                               "end_index": frames[min(3, len(frames) - 1)],
+                               "peak_index": frames[min(3, len(frames) - 1)]}
+            else:
+                duration = properties["end_offset_sec"]["maximum"]
+                coordinates = {"start_offset_sec": 0.0, "end_offset_sec": duration,
+                               "peak_offset_sec": duration / 2}
+            result = {"events": [{"event_id": "e1", "summary": "mock event",
+                       "subject": "mock subject", "category": "other", "reason": "mock backend",
+                       "highlight_score": 0.75, "completeness_score": 0.8,
+                       **coordinates,
+                       "observed_result": "mock result", "uncertainty": None}],
+                      "local_recommendations": ["e1"]}
+            return ModelResponse(json.dumps(result), None, "mock", "mock", "stop", None)
         frames = schema["properties"]["candidates"]["items"]["properties"]["start_index"]["enum"]
         result = {
             "has_highlight": True,

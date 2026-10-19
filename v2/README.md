@@ -226,6 +226,36 @@ _SUCCESS.json
 Stage 2 只输出主体文本 `subject`，不输出 `subject_point`。低帧率粗采样上的
 点定位误差较大，空间点提示将由后续 Stage 3.5 在帧级高光区间确定后单独生成。
 
+事件表可通过 `event_selection.coordinate_system: offset_seconds` 试验窗口内秒数定位，
+默认仍为 `sample_index`。秒数模式仅支持携带窗口内 PTS 的 `jpeg_sequence`，使用
+`event_catalog_prompts.yaml` 中的 `catalog_seconds_*` 提示词；模型输出
+`start_offset_sec/peak_offset_sec/end_offset_sec`，直接对应视频的 seconds 标签。
+程序按真实采样 PTS 向前查找起点、向后查找终点、在区间内选最近峰值图，再复用
+原有包含末帧的编号解析。超出窗口、非有限数及逆序直接拒绝，不猜测编号或静默乘二。
+窗口边缘限定到现有采样图；模型原秒数保存在事件的 `model_offsets_sec`，便于审计。
+这只是可选定位协议，不调整抽帧、评分、合并或边界细化。20261019 的六视频集群对照
+中，冻结视觉参考的最终区间宏平均 F1 为 68.25% → 81.59%（3升3降）；尚未验证426视频
+或官方得分，默认不启用。结果位于工作区 `output/stage2_event_seconds_cluster_ab_20261019`。
+
+随后使用1016报告中区间F1低于50%的71个视频，在集群完成当前秒数方案与1016保存结果的
+对比：宏平均F1为32.71% → 53.62%，62升、7降、2持平。参考来自助理逐画面分析，
+并非官方真值；这也不是仅改变坐标字段的消融实验。仅324因输出截断临时将输出预算
+从4096提高至8192，其他70个结果未改；该预算例外没有写入默认配置。
+结果位于工作区 `output/stage2_low_f1_seconds_cluster_20261019`。
+
+可选的事件表模式保留原抽帧、窗口、生成预算、评分及边界细化配置。在独立配置中
+增加 `event_selection: {mode: local}`，并通过
+`--prompts configs/stage2/event_catalog_prompts.yaml` 指定事件提示词，即可让一次视觉
+请求同时输出完整事件表和局部推荐。将模式改为 `global_text` 时，再用一次纯文本
+请求从全视频事件表选择已有事件 ID；复选不会修改视觉阶段的边界、分数和理由。
+未配置该项或使用 `disabled` 时仍走原流程及原提示词。
+
+事件模式额外保存 `event_catalogs.jsonl`（包括未推荐事件及实际 PTS 映射）和
+`event_selection.json`。纯文本模式还保存 `global_selection_request.json`、
+`global_selection_raw_responses.jsonl` 和 `global_selection.json`。所有编号必须属于
+实际输入图，满足起点 ≤ 证据图 ≤ 终点；这只保证编号合法，画面语义是否匹配仍需评估。
+不同模式需使用独立输出目录，旧成功结果不能当作新模式缓存复用。
+
 模型仅返回本次输入图的局部序号 `start_index/end_index`（每次从 0 开始，
 终点包含该图），不再要求模型输出证据数组。提示词不再列出源帧号
 或全局 sample_id。程序按实际发送顺序查表恢复源帧号和 sample_id，再使用
