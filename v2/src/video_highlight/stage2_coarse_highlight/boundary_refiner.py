@@ -15,6 +15,7 @@ from video_highlight.common.frame_timeline import FrameTimeline, timeline_from_m
 from video_highlight.common.hashing import mapping_sha256
 
 from .qwen_adapter import ModelResponseError, QwenBackend
+from .boundary_guard import apply_boundary_guard
 from .response_parser import ResponseParseError, _balanced_json_object
 
 BOUNDARY_VERSION = "single_frame_denoise.v8"
@@ -184,7 +185,12 @@ def refine_candidates(candidates: list[dict[str, Any]], metadata: dict[str, Any]
     results = []
     for candidate, key, windows in plans:
         if key in completed:
-            results.append({**candidate, **completed[key]["result_times"]})
+            updated, guarded_record = apply_boundary_guard(candidate, completed[key], config)
+            if guarded_record != completed[key]:
+                records = [guarded_record if row["key"] == key else row for row in records]
+                completed[key] = guarded_record
+                write_jsonl(log_path, records)
+            results.append(updated)
             continue
         record: dict[str, Any] = {"key": key, "candidate_id": candidate["candidate_id"],
                                  "subject": candidate.get("subject"), "reason": candidate.get("reason"),
@@ -270,6 +276,7 @@ def refine_candidates(candidates: list[dict[str, Any]], metadata: dict[str, Any]
         else:
             record["status"] = "completed"
         record["result_times"] = {k: updated[k] for k in ("start_sec", "end_sec")}
+        updated, record = apply_boundary_guard(candidate, record, config)
         records.append(record)
         write_jsonl(log_path, records)
         results.append(updated)
