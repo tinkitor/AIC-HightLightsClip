@@ -1,0 +1,91 @@
+{
+  "api": {
+    "api_key": "EMPTY",
+    "base_url": "http://127.0.0.1:18040/v1",
+    "healthcheck_on_start": true,
+    "max_retries": 2,
+    "model": "qwen-highlight-full-6a4b1c2",
+    "timeout_sec": 300.0
+  },
+  "boundary_refinement": {
+    "enable_thinking": false,
+    "enabled": true,
+    "fps": 8.0,
+    "jpeg_quality": 90,
+    "max_side": 768,
+    "radius_sec": 1.0,
+    "save_frames": false
+  },
+  "context": {
+    "audio_event_min_score": 0.25,
+    "max_asr_segments": 32,
+    "max_audio_bins": 64,
+    "max_audio_events": 24,
+    "max_frames": 64
+  },
+  "generation": {
+    "extra_body": {
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "mm_processor_kwargs": {
+        "do_sample_frames": false,
+        "fps": 2.0
+      },
+      "thinking_token_budget": 1024
+    },
+    "max_tokens": 4096,
+    "response_format": {
+      "type": "json_object"
+    },
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "merging": {
+    "expand_after_sec": 0.0,
+    "expand_before_sec": 0.0,
+    "max_merge_gap_sec": 0.0,
+    "min_duration_sec": 0.5
+  },
+  "parsing": {
+    "retries": 1
+  },
+  "runtime": {
+    "backend": "openai",
+    "persist_raw_responses": true,
+    "persist_request_descriptors": true,
+    "video_workers": 1
+  },
+  "schema_version": "stage2.v2",
+  "scoring": {
+    "min_candidate_score": 0.44,
+    "neutral_quality_score": 0.0,
+    "neutral_stability_score": 0.0,
+    "weights": {
+      "audio": 0.0,
+      "event": 0.4,
+      "quality": 0.0,
+      "semantic": 0.6,
+      "stability": 0.0
+    }
+  },
+  "video_input": {
+    "allowed_url_schemes": [
+      "http",
+      "https",
+      "file"
+    ],
+    "codec": "libx264",
+    "crf": 28,
+    "ffmpeg_bin": "ffmpeg",
+    "ffprobe_bin": "ffprobe",
+    "fps": 2.0,
+    "include_time_range_fields": false,
+    "keep_encoded_video": false,
+    "max_payload_mib": 64.0,
+    "mode": "jpeg_sequence",
+    "pixel_format": "yuv420p",
+    "preset": "veryfast",
+    "url_template": ""
+  }
+}

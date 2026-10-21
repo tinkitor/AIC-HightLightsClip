@@ -1,0 +1,41 @@
+{
+  "source_experiment": "stage2_qwen_empty_review_20261021",
+  "simplified_source": "stage2_simplified_prompt_ab_20261021/new",
+  "policies": [
+    "all_highlights.v1",
+    "all_highlights.simplified.v2",
+    "empty_highlight_review.v1"
+  ],
+  "sha256": {
+    "src/video_highlight/stage2_coarse_highlight/direct_seconds.py": "c04b696c3a5a4dd784d2e7087a4786b67f09a56db764f2925c98818815283232",
+    "src/video_highlight/stage2_coarse_highlight/direct_selection_policy.py": "04e416b97898e7d25f1966c6853ba721e71275c4d071cd7a2dffd5228710231f",
+    "src/video_highlight/stage2_coarse_highlight/simplified_selection_policy.py": "4ba966587047017956b572d0f775ade56b66307717f2be867edaabeae44687a4",
+    "src/video_highlight/stage2_coarse_highlight/empty_review_policy.py": "4babc182a0efbd1340236f50f6258e61fb7611608076872c31d8bdfc0db2f16f",
+    "configs/stage2/qwen_simplified_20261021/config_new.json": "95f34ed6023962557107f6edbb3c9c6c3a21620813f96a2b7804b61e02b53758",
+    "configs/stage2/qwen_simplified_20261021/empty_review_window_ids.json": "0215ec0b52029dfc3787138215d629a6f521e6f53bb207b6d7691590406dd93b",
+    "configs/stage2/qwen_simplified_20261021/prompts_1016.json": "7b7b97420aca11231b882514aa2f2eec51c3c8372e2d0f3e12cca65619265815"
+  },
+  "retry_video_ids": [
+    "26",
+    "28",
+    "29",
+    "30",
+    "33",
+    "40",
+    "42",
+    "45",
+    "50",
+    "52",
+    "53",
+    "80"
+  ],
+  "scheduler": {
+    "cpu_per_job": 2,
+    "gpus_per_job": 1,
+    "gmem_mib": 16384,
+    "service_memory_mib": 16384,
+    "video_workers": 1,
+    "physical_gpu_serial_including_boundary": true
+  },
+  "scope": "Stage2 only; preserve first-run outputs; no automatic retry or downstream"
+}
